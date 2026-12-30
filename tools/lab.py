@@ -453,7 +453,7 @@ def add_ways_in(name):
     if mysql(name, "-Ne", "select user from mysql.user where user = 'edward'").stdout.strip():
         return
     grant = "grant select on shop.* to"
-    mysql(name, "-e", f"install soname 'auth_ed25519'; create user edward identified via ed25519 using password('lab-édward'); {grant} edward")
+    mysql(name, "-e", f"install soname 'auth_ed25519'; create user edward identified via ed25519 using password('lab-édward'); {grant} edward; grant select on objects.* to edward")
     if name in ("ma118", "ma131"):
         mysql(name, "-e", f"install soname 'auth_parsec'; create user parsival identified via parsec using password('lab-pärsec'); {grant} parsival")
     if name in ("ma114", "ma118", "ma131"):

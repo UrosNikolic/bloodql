@@ -98,3 +98,108 @@ test "DUCK-02 a file is only held while somebody here works on it, and two tabs 
         bloodql.db.Engines.close(two)
     }
 }
+
+/// A schema with one of everything, and a second file that is attached.
+const DUCK_EVERYTHING: str = r#"
+create type mood as enum ('Sad', 'it''s ok', 'happy');
+create type point as struct(x double, "Big Y" double);
+create sequence invoice_no start 100 increment 5 maxvalue 1000 cycle;
+create table makers(id integer primary key, name varchar not null unique, country varchar default 'RS');
+create table coffees(id bigint default nextval('invoice_no') primary key, maker integer references makers(id), name varchar not null, price decimal(8,2) check (price > 0), tags varchar[], how mood, spot point, half decimal(9,3) generated always as (price / 2) virtual);
+create table lines(a integer, b integer, note varchar, primary key(b, a));
+create table parts(x integer, y integer, foreign key (x, y) references lines(b, a));
+create table loose(code varchar not null, other integer not null, word varchar, unique(code, other));
+create table bare(n integer, t varchar);
+create index coffees_name on coffees(name);
+create index coffees_name_too on coffees(name);
+create unique index coffees_low on coffees(lower(name), maker);
+create index makers_again on makers(name);
+comment on table coffees is 'What we roast, it''s good';
+comment on column coffees.price is 'In euro';
+create view cheap as select * from coffees where price < 10;
+create macro add_tax(x, rate := 0.2) as x * (1 + rate);
+create macro cheap_of(m) as table select * from coffees where maker = m;
+create schema stock;
+create schema stock.cold;
+create schema "Odd.""one";
+create table stock.cold.ice(id integer primary key);
+create table stock.boxes(id integer primary key, size integer);
+create table stock.moves(box integer references stock.boxes(id));
+create table "Odd.""one"."My ""table"(id integer primary key, "a b" integer);
+create trigger seen after insert on makers referencing new table as n for each statement insert into lines select id, id, name from n
+"#
+
+@tag("lab")
+test "DUCK-04 everything in a DuckDB file is listed, and says what it is" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("everything")
+        let (other, o) = duck_open("attached")
+        let wrong = ""
+        if duck_sql(o, .Plain, "create table old(id integer primary key, v varchar)") != "changed 0" { wrong.push("the other file\n") }
+        bloodql.db.Engines.close(o)
+        for one in bloodql.editor.statements(DUCK_EVERYTHING, .DuckDb) { let said = duck_sql(s, .Plain, DUCK_EVERYTHING[one.from..one.to].clone()); if said != "changed 0" { wrong.push("${DUCK_EVERYTHING[one.from..one.to]} gives $said\n") } }
+        let attached = duck_sql(s, .Plain, "attach '$other' as \"old.file\"")
+        if attached != "changed 0" { wrong.push("attach gives $attached\n") }
+        assert bloodql.db.run(s, 1, .Read, 1000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.DuckDb))])
+        let done = bloodql.db.wait_for(s, 1, 20000)
+        if done.failure.message != "" { wrong.push("${done.failure.message}\n") }
+        let has = bloodql.catalog.contents(done.handle, done.rows)
+        bloodql.db.Engines.free(done.handle)
+        if std.text.join(has.schemas, " | ") != "main | \"Odd.\"\"one\" | stock | stock.cold | \"old.file\".main" { wrong.push("schemas ${std.text.join(has.schemas, " | ")}\n") }
+        let list = ""
+        for one in has.objects { if one.kind != "extension" { list.push("${one.schema}/${one.kind} ${one.name}${if one.detail == "" { "" } else { " ${one.detail}" }}; ") } }
+        let wants = "main/table bare; main/table coffees; main/table lines; main/table loose; main/table makers; main/table parts; main/view cheap; main/macro add_tax (x, rate); main/table macro cheap_of (m); main/sequence invoice_no; main/enum mood enum; main/type point struct; \"Odd.\"\"one\"/table My \"table; stock/table boxes; stock/table moves; stock.cold/table ice; \"old.file\".main/table old; /attached database old.file duckdb; "
+        if list != wants { wrong.push("list\n  $list\n  $wants\n") }
+        // Every one of them can be asked about, and whatever has rows can be read by the path it is given.
+        for one in has.objects {
+            assert bloodql.db.run(s, 2, .Read, 1000, [bloodql.catalog.inside_statement(.DuckDb, one, .Own)])
+            let inside = bloodql.db.wait_for(s, 2, 20000)
+            let facts = bloodql.catalog.facts(inside.handle, inside.rows)
+            let script = ""
+            let all = ""
+            for f in facts { if f.section == "Definition" { script = f.value.clone() } else { all.push("${f.section}/${f.name}/${f.kind}/${f.detail}/${f.value}/${f.note}\n") } }
+            if inside.failure.message != "" || facts.len() == 0 { wrong.push("${one.kind} ${one.name} says ${inside.failure.message}\n") }
+            bloodql.db.Engines.free(inside.handle)
+            if bloodql.catalog.script_statement(.DuckDb, one) is .Some(more) { let said = duck_say(s, .Read, more); if one.name == "point" && said != "1; Definition    create type main.point as STRUCT(x DOUBLE, \"Big Y\" DOUBLE); NULL" { wrong.push("point $said\n") } }
+            if one.form != .Other { let read = duck_sql(s, .Read, "select count(*) from ${one.path(.DuckDb)}"); if read != "1; 0" { wrong.push("${one.path(.DuckDb)} gives $read\n") } }
+            for (name, wanted, text) in [
+                ("coffees", "Columns/price/decimal(8,2)///In euro", all.clone()), ("coffees", "Columns/how/enum('Sad', 'it''s ok', 'happy')///", all.clone()), ("coffees", "Columns/spot/struct(x double, \"Big Y\" double)///", all.clone()),
+                ("coffees", "/computed/", all.clone()), ("coffees", "foreign key//(maker) references makers(id)/", all.clone()), ("coffees", "Suggestions/coffees_name_too/not needed//Does the same as coffees_name, which can do its work./", all.clone()),
+                ("makers", "Suggestions/makers_again/not needed//Does the same as makers_name_key, which can do its work./", all.clone()), ("makers", "Triggers/seen/after insert//", all.clone()), ("coffees", "comment on column main.coffees.\"price\" is 'In euro';", script.clone()),
+                ("coffees", "comment on table main.coffees is 'What we roast, it''s good';", script.clone()), ("coffees", "CREATE UNIQUE INDEX coffees_low", script.clone()), ("makers", "CREATE TRIGGER seen", script.clone()),
+                ("mood", "create type main.mood as enum ('Sad', 'it''s ok', 'happy');", script.clone()), ("mood", "Values/it's ok/", all.clone()), ("add_tax", "create macro main.add_tax(x, rate) as (x * (1 + rate));", script.clone()), ("cheap_of", "as table SELECT * FROM coffees", script.clone()),
+                ("invoice_no", "Storage/Step///5/", all.clone()), ("invoice_no", "CREATE SEQUENCE", script.clone()), ("old.file", "Storage/Kind///duckdb/", all.clone())] {
+                if one.name == name && !std.text.contains(text, wanted) { wrong.push("$name misses $wanted in\n$text\n") }
+            }
+        }
+        // The columns, with what tells a row apart and where the links go.
+        for (schema, name, says) in [
+            ("main", "coffees", "id bigint key given; maker integer null > main.makers.id; name varchar; price decimal(8,2) null; tags varchar[] null; how enum('Sad', 'it''s ok', 'happy') null; spot struct(x double, \"Big Y\" double) null; half decimal(9,3) null made; "),
+            ("main", "loose", "code varchar one; other integer one; word varchar null; "), ("main", "bare", "n integer null; t varchar null; "),
+            ("main", "parts", "x integer null > main.lines.b with 2; y integer null > main.lines.a with 2; "), ("\"Odd.\"\"one\"", "My \"table", "id integer key; a b integer null; "),
+            ("stock", "moves", "box integer null > stock.boxes.id; "), ("\"old.file\".main", "old", "id integer key; v varchar null; ")] {
+            let t = bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), kind: "table" }
+            assert bloodql.db.run(s, 3, .Read, 1000, [bloodql.catalog.fields_statement(.DuckDb, t)])
+            let columns = bloodql.db.wait_for(s, 3, 20000)
+            let said = ""
+            for f in bloodql.catalog.fields(columns.handle, columns.rows) {
+                said.push("${f.name} ${f.kind}${if f.primary { " key" } else { "" }}${if f.unique { " one" } else { "" }}${if f.nullable { " null" } else { "" }}${match f.filled { "d" => " given", "g" => " made", _ => "" }}")
+                if f.link != "" { said.push(" > ${f.link_schema}.${f.link}.${f.link_column}${if f.pairs.len() > 0 { " with ${f.pairs.len()}" } else { "" }}") }
+                said.push("; ")
+            }
+            bloodql.db.Engines.free(columns.handle)
+            if said != says { wrong.push("$name\n  $said ${columns.failure.message}\n  $says\n") }
+        }
+        let keys = duck_say(s, .Read, bloodql.catalog.keys_statement(.DuckDb, bloodql.catalog.Object { schema: "main", name: "lines", kind: "table" }))
+        if keys != "2; lines_b_a_pkey b; lines_b_a_pkey a" { wrong.push("keys $keys\n") }
+        assert bloodql.db.run(s, 4, .Read, 100000, [bloodql.diagram.statement(.DuckDb)])
+        let drawn = bloodql.db.wait_for(s, 4, 20000)
+        let map = bloodql.diagram.read(drawn.handle, drawn.rows)
+        if drawn.failure.message != "" { wrong.push("diagram ${drawn.failure.message}\n") }
+        bloodql.db.Engines.free(drawn.handle)
+        if map.nodes.len() != 12 || map.links.len() != 4 { wrong.push("the diagram has ${map.nodes.len()} tables and ${map.links.len()} links\n") }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

@@ -278,7 +278,10 @@ pub fn Connection.problem(c: Connection) -> Option<str> {
         if cloud_problem(c) is .Some(why) { return .Some(why.clone()) }
     } else if c.is_convex() {
         if convex_problem(c) is .Some(why) { return .Some(why.clone()) }
-    } else if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
+    } else if c.is_file() {
+        if c.kind == .DuckDb && c.ssh != "" { return .Some("DuckDB opens files on this computer only. Copy the file here, or mount its folder.") }
+        return if c.file == "" { .Some("Choose a database file.") } else { .None }
+    }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
@@ -312,12 +315,16 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     let scheme = std.text.find(text, "://") catch { _ => text.len() }
     if scheme == text.len() || std.text.contains(text[0..scheme], ";") {
         if from_words(text) is .Some((c, password)) { let one = settled_link(c); return .Some((move one, password.clone())) }
-        let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
+        let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || names_duck(text) || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
         return if looks { .Some((from_file(text), "")) } else { .None }
     }
     // SQLAlchemy puts the name of its driver behind the engine.
     let kind: view str = text[0..std.text.find(text[0..scheme], "+") catch { _ => scheme }]
-    if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
+    if kind == "sqlite" || kind == "file" || kind == "duckdb" {
+        let c = from_file(decode(text[scheme + 3..text.len()]))
+        if kind == "duckdb" { c.kind = .DuckDb }
+        return .Some((move c, ""))
+    }
     if kind == "ssh" || kind == "sftp" {
         // Such as ssh://you@server.example.com/var/lib/shop.db, where a path that begins with ~ starts at home there.
         let whole: view str = text[scheme + 3..text.len()]
@@ -447,8 +454,8 @@ fn settled_link(from: Connection) -> Connection {
 pub fn Connection.link(c: Connection) -> str {
     if c.is_d1() { return cloud_link(c) }
     if c.is_convex() { return convex_link(c) }
-    if c.kind == .Sqlite {
-        if c.ssh == "" { return c.file.clone() }
+    if c.is_file() {
+        if c.ssh == "" { return if c.kind == .DuckDb && !names_duck(c.file) { "duckdb://${c.file}" } else { c.file.clone() } }
         // Without a slash in front it starts at home there.
         let far = "ssh://${c.ssh}${if std.text.starts_with(c.file, "/") || std.text.starts_with(c.file, "~/") { "" } else { "/~" }}"
         for part in std.text.split(c.file, "/") { if part != "" { far.push("/"); if part == "~" { far.push("~") } else { std.enc.push_percent(mut far, part, .Component) } } }
@@ -477,8 +484,18 @@ pub fn Connection.link(c: Connection) -> str {
     out
 }
 
+/// Whether a file is called what DuckDB calls its own.
+pub fn names_duck(path: str) -> bool { let low = std.text.lower(path); std.text.ends_with(low, ".duckdb") || std.text.ends_with(low, ".ddb") }
+
+/// The same connection, with the kind that its file really is. Both kinds are often called `.db`, and only the file knows.
+pub fn Connection.looked(c: Connection) -> Connection needs { bloodql.db.Engines } {
+    let out = c.clone()
+    if c.kind == .Sqlite && c.is_file() && c.ssh == "" && bloodql.db.Engines.duck_is(c.file) == 1 { out.kind = .DuckDb }
+    out
+}
+
 pub fn from_file(path: str) -> Connection {
-    let c = Connection { kind: .Sqlite, file: path.clone(), tls: .Off, label: .Local, access: .Ask }
+    let c = Connection { kind: if names_duck(path) { .DuckDb } else { .Sqlite }, file: path.clone(), tls: .Off, label: .Local, access: .Ask }
     c.name = suggested_name(c)
     c
 }
@@ -486,7 +503,7 @@ pub fn from_file(path: str) -> Connection {
 pub fn suggested_name(c: Connection) -> str {
     if c.is_d1() { return if c.database == "" { "Cloudflare D1" } else { c.database.clone() } }
     if c.is_convex() { return if c.host == "" { "Convex" } else if is_local(c.host) { "convex" } else { c.host[0..std.text.find(c.host, ".") catch { _ => c.host.len() }].clone() } }
-    if c.kind == .Sqlite {
+    if c.is_file() {
         let slash = std.text.rfind(c.file, "/") catch { _ => c.file.len() }
         return if slash + 1 < c.file.len() { c.file[slash + 1..c.file.len()].clone() } else { c.file.clone() }
     }
@@ -522,7 +539,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => if c.maria { "mariadb" } else { "mysql" }, .ClickHouse => "clickhouse", .SqlServer => "sqlserver", .Trino => "trino", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => if c.maria { "mariadb" } else { "mysql" }, .ClickHouse => "clickhouse", .SqlServer => "sqlserver", .DuckDb => "duckdb", .Trino => "trino", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         if c.tint != .Plain { push_line(mut out, "color", std.text.lower(c.tint.name())) }
         push_line(mut out, "folder", c.folder)
@@ -590,7 +607,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: written(item, "name")
-            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" | "mariadb" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, "trino" => .Trino, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" | "mariadb" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, "trino" => .Trino, "duckdb" => .DuckDb, _ => .Postgres }
             maria: (item.get_str("engine") ?? "") == "mariadb"
             tint: tint_of(item.get_str("color") ?? "") ?? .Plain
             folder: std.text.trim(item.get_str("folder") ?? "").clone()
@@ -653,6 +670,7 @@ pub fn usual_schema(c: Connection, all: [str]) -> str {
     let wanted = match c.kind {
         .Postgres => "public"
         .SqlServer => "dbo"
+        .DuckDb => "main"
         // It stands behind the catalog, as in `lake/sales`.
         .Trino => { let parts = std.text.splitn(c.database, "/", 2); if parts.len() == 2 && parts[1] != "" { std.text.lower(parts[1]) } else { "default" } }
         _ => c.database.clone()

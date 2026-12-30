@@ -1,0 +1,253 @@
+/// What a file of DuckDB holds, and the files that are attached to it. A schema may stand in another one there, so its name can
+/// have several parts, as in `stock.cold`, or `archive.main` in an attached file.
+namespace bloodql.catalog
+
+/// Every schema with its whole name. A part is only quoted when it has a dot or a quote itself, so that `space_in` can tell the
+/// parts apart again.
+const DUCK_SPACE: str = r#"with recursive space(id, base, path, own) as (
+    select oid, database_name, case when database_name = current_database() then '' when regexp_matches(database_name, '[."]') then '"' || replace(database_name, '"', '""') || '".' else database_name || '.' end
+        || case when regexp_matches(schema_name, '[."]') then '"' || replace(schema_name, '"', '""') || '"' else schema_name end, database_name = current_database()
+        from duckdb_schemas() where parent_schema_oid is null and (not internal or schema_name = 'main') and database_name not in ('system', 'temp')
+    union all
+    select s.oid, base, path || '.' || case when regexp_matches(s.schema_name, '[."]') then '"' || replace(s.schema_name, '"', '""') || '"' else s.schema_name end, own
+        from space join duckdb_schemas() s on s.database_name = base and s.parent_schema_oid = id
+)"#
+
+const DUCK_OBJECTS: str = r#", everything(own, space, rank, section, form, kind, name, detail, rows, id) as (
+    select own, path, 0, '', '', 'schema', path, '', null, '' from space
+    union all
+    select own, path, 1, 'Tables', 't', 'table', table_name, '', estimated_size, cast(table_oid as varchar) from duckdb_tables() join space on id = schema_oid and base = database_name where not internal
+    union all
+    select own, path, 2, 'Views', 'v', 'view', view_name, '', null, cast(view_oid as varchar) from duckdb_views() join space on id = schema_oid and base = database_name where not internal
+    union all
+    select own, path, if(function_type = 'macro', 3, 4), if(function_type = 'macro', 'Macros', 'Table macros'), '', if(function_type = 'macro', 'macro', 'table macro'), function_name,
+        string_agg('(' || array_to_string(parameters, ', ') || ')', ' and '), null, cast(function_oid as varchar)
+        from duckdb_functions() f join space on base = f.database_name and path = case when own then '' else base || '.' end || f.schema_name where function_type in ('macro', 'table_macro') and not internal group by all
+    union all
+    select own, path, 5, 'Sequences', '', 'sequence', sequence_name, '', null, cast(sequence_oid as varchar) from duckdb_sequences() join space on id = schema_oid and base = database_name where not temporary
+    union all
+    select own, path, 6, 'Types', '', if(logical_type = 'ENUM', 'enum', 'type'), type_name, lower(logical_type), null, cast(type_oid as varchar) from duckdb_types() join space on id = schema_oid and base = database_name where not internal
+    union all
+    select false, '~', 7, 'Attached', '', 'attached database', database_name, type, null, '' from duckdb_databases() where not internal and database_name <> current_database()
+    union all
+    select false, '~', 8, 'Extensions', '', 'extension', extension_name, if(loaded, 'loaded', ''), null, '' from duckdb_extensions() where installed or loaded
+    union all
+    select false, '~', 9, 'Secrets', '', 'secret', name, type, null, '' from duckdb_secrets()
+)
+select if(rank >= 7, '', space), section, form, kind, name, detail, rows, id from everything
+order by rank >= 7, not own, space <> 'main', space, rank, lower(name)
+"#
+
+/// The columns `fields` reads. A table without a main key borrows the shortest unique rule or index that is always filled.
+const DUCK_FIELDS: str = r#", t as (select base, id, path from space where path = $1),
+con as (select k.* from duckdb_constraints() k join t on k.database_name = t.base and k.schema_oid = t.id and k.table_name = $2),
+uq as (
+    select constraint_column_names as names from con where constraint_type = 'UNIQUE'
+    union all
+    select [trim(e, '"') for e in string_split(trim(expressions, '[]'), ', ')] from duckdb_indexes() i join t on i.database_name = t.base and i.schema_oid = t.id
+        where i.table_name = $2 and is_unique and not contains(expressions, '(') and not contains(expressions, '''')
+), alone as (
+    select names from uq where not exists (select 1 from con where constraint_type = 'PRIMARY KEY')
+        and len(names) = (select count(*) from duckdb_columns() q join t on q.database_name = t.base and q.schema_oid = t.id where q.table_name = $2 and not q.is_nullable and list_contains(names, q.column_name))
+    order by len(names), names limit 1
+)
+select c.column_name, if(regexp_matches(c.data_type, 'STRUCT|UNION|ENUM|"|'''), c.data_type, lower(c.data_type)), c.is_nullable,
+    exists (select 1 from con where constraint_type = 'PRIMARY KEY' and list_contains(constraint_column_names, c.column_name)),
+    f.referenced_table, '', '', if(f.referenced_table is null, '', t.path), f.referenced_column_names[list_position(f.constraint_column_names, c.column_name)], c.column_index,
+    case when c.is_generated then 'g' when c.column_default is not null then 'd' else '' end, null, null,
+    if(len(f.constraint_column_names) > 1, array_to_string([m || chr(31) || f.referenced_column_names[i] for m, i in f.constraint_column_names], chr(30)), null),
+    exists (select 1 from alone where list_contains(names, c.column_name))
+from t join duckdb_columns() c on c.database_name = t.base and c.schema_oid = t.id
+left join lateral (select * from con where constraint_type = 'FOREIGN KEY' and list_contains(constraint_column_names, c.column_name) order by len(constraint_column_names), constraint_index limit 1) f on true
+where c.table_name = $2 order by c.column_index
+"#
+
+/// Every column of every table, with the links between them. Links never leave their schema there.
+const DUCK_DIAGRAM: str = r#", con as (select k.*, path from duckdb_constraints() k join space on base = k.database_name and id = k.schema_oid where constraint_type in ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY'))
+select space.path, c.table_name, c.column_name, if(regexp_matches(c.data_type, 'STRUCT|UNION|ENUM|"|'''), c.data_type, lower(c.data_type)), c.is_nullable, p.constraint_type is not null,
+    exists (select 1 from con u where u.path = space.path and u.table_name = c.table_name and u.constraint_type = 'UNIQUE' and u.constraint_column_names = [c.column_name]),
+    if(f.referenced_table is null, null, space.path), f.referenced_table, f.referenced_column_names[list_position(f.constraint_column_names, c.column_name)], f.constraint_name, null, null, if(c.is_generated, null, c.column_default), false,
+    null, null, coalesce(list_position(p.constraint_column_names, c.column_name), 0), coalesce(list_position(f.constraint_column_names, c.column_name), 0), if(c.is_generated, c.generation_expression, ''), false, '', v.view_name is not null
+from duckdb_columns() c join space on base = c.database_name and id = c.schema_oid
+left join con p on p.path = space.path and p.table_name = c.table_name and p.constraint_type = 'PRIMARY KEY' and list_contains(p.constraint_column_names, c.column_name)
+left join con f on f.path = space.path and f.table_name = c.table_name and f.constraint_type = 'FOREIGN KEY' and list_contains(f.constraint_column_names, c.column_name)
+left join duckdb_views() v on v.database_name = base and v.schema_oid = id and v.view_name = c.table_name
+where not c.internal order by not own, space.path <> 'main', space.path, c.table_name, c.column_index
+"#
+
+pub fn duck_diagram() -> str { "$DUCK_SPACE$DUCK_DIAGRAM" }
+
+/// Every unique rule and index over plain columns, the main key first.
+const DUCK_KEYS: str = r#", t as (select base, id from space where path = $1)
+select name, unnest(names) from (
+    select 0 as rank, constraint_name as name, constraint_column_names as names from duckdb_constraints() k join t on k.database_name = base and k.schema_oid = id where k.table_name = $2 and constraint_type = 'PRIMARY KEY'
+    union all select 1, constraint_name, constraint_column_names from duckdb_constraints() k join t on k.database_name = base and k.schema_oid = id where k.table_name = $2 and constraint_type = 'UNIQUE'
+    union all select 2, index_name, [trim(e, '"') for e in string_split(trim(expressions, '[]'), ', ')] from duckdb_indexes() i join t on i.database_name = base and i.schema_oid = id
+        where i.table_name = $2 and is_unique and not contains(expressions, '(') and not contains(expressions, '''')
+) order by rank, name
+"#
+
+/// Everything about one thing. The kind picks its rows, and the script stands at the end.
+const DUCK_INSIDE: str = r#", t as (select base, id, path from space where path = $1),
+rel as (
+    select table_oid as oid, 'table' as kind, sql, comment, estimated_size as rows from duckdb_tables() x join t on x.database_name = base and x.schema_oid = id where table_name = $2 and $3 = 'table'
+    union all select view_oid, 'view', sql, comment, null from duckdb_views() x join t on x.database_name = base and x.schema_oid = id where view_name = $2 and $3 = 'view'
+), ix as (select x.* from duckdb_indexes() x join t on x.database_name = base and x.schema_oid = id where table_name = $2 and $3 = 'table'),
+trg as (select x.* from duckdb_triggers() x join t on x.database_name = base and x.schema_oid = id where table_name = $2 and $3 = 'table'),
+con as (select x.* from duckdb_constraints() x join t on x.database_name = base and x.schema_oid = id where table_name = $2 and $3 = 'table' and constraint_type <> 'NOT NULL'),
+seq as (select x.* from duckdb_sequences() x join t on x.database_name = base and x.schema_oid = id where sequence_name = $2 and $3 = 'sequence'),
+mac as (select x.* from duckdb_functions() x join t on x.database_name = base where function_name = $2 and not x.internal and $3 = replace(function_type, '_', ' ') and path = if(base = current_database(), '', base || '.') || x.schema_name),
+typ as (select x.* from duckdb_types() x join t on x.database_name = base and x.schema_oid = id where type_name = $2 and not x.internal and $3 in ('enum', 'type'))
+select section, name, kind, detail, value, note from (
+    select 1 as rank, c.column_index as spot, 'Columns' as section, c.column_name as name, if(regexp_matches(c.data_type, 'STRUCT|UNION|ENUM|"|'''), c.data_type, lower(c.data_type)) as kind,
+        concat_ws(', ', if(c.is_nullable, null, 'required'), if(c.is_generated, 'computed', null)) as detail, coalesce(c.generation_expression, c.column_default) as value, c.comment as note
+        from duckdb_columns() c join t on c.database_name = base and c.schema_oid = id where c.table_name = $2 and $3 in ('table', 'view')
+    union all
+    select 2, constraint_index, 'Keys and rules', constraint_name, lower(constraint_type), '', case when constraint_type = 'CHECK' then regexp_replace(constraint_text, '^CHECK ?', '') when constraint_type = 'FOREIGN KEY' then regexp_replace(replace(constraint_text, ' REFERENCES ', ' references '), '^FOREIGN KEY ', '')
+        else '(' || array_to_string(constraint_column_names, ', ') || ')' end, null from con
+    union all
+    select 3, index_oid, 'Indexes', index_name, '', if(is_unique, 'unique', ''), rtrim(sql, ';'), comment from ix
+    union all
+    select 3, 1000000, 'Suggestions', a.index_name, 'not needed', '', 'Does the same as ' || coalesce(min(b.index_name), (select min(constraint_name) from con where constraint_type in ('PRIMARY KEY', 'UNIQUE') and array_to_string(constraint_column_names, ', ') = regexp_replace(a.expressions, '[\[\]"'']', '', 'g'))) || ', which can do its work.', null
+        from ix a left join ix b on a.expressions = b.expressions and a.index_name <> b.index_name and (b.is_unique or a.index_name > b.index_name) where not a.is_unique group by a.index_name, a.expressions
+    union all
+    select 4, trigger_oid, 'Triggers', trigger_name, lower(action_timing || ' ' || event_manipulation), '', sql, comment from trg
+    union all
+    select 5, 1, 'Storage', 'Rows', '', '', cast(rows as varchar), null from rel where rows is not null
+    union all
+    select 5, 2, 'Storage', 'Comment', '', '', comment, null from rel where comment is not null
+    union all
+    select 5, x.spot, 'Storage', x.name, '', '', x.value, null from seq cross join lateral (values (1, 'Last value', coalesce(cast(last_value as varchar), 'not used yet')), (2, 'Starts spot', cast(start_value as varchar)), (3, 'Step', cast(increment_by as varchar)),
+        (4, 'Lowest', cast(min_value as varchar)), (5, 'Highest', cast(max_value as varchar)), (6, 'Starts again', if(cycle, 'yes', 'no'))) x(spot, name, value)
+    union all
+    select 1, i, 'Arguments', p, coalesce(lower(parameter_types[i]), ''), '', null, null from (select parameters, parameter_types, unnest(parameters) as p, generate_subscripts(parameters, 1) as i from mac)
+    union all
+    select 1, i, 'Values', p, '', '', null, null from (select unnest(labels) as p, generate_subscripts(labels, 1) as i from typ where labels is not null)
+    union all
+    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_databases() d cross join lateral (values (1, 'Kind', d.type), (2, 'File', d.path), (3, 'Read only', if(d.readonly, 'yes', 'no')), (4, 'Encrypted', if(d.encrypted, 'yes', 'no'))) x(spot, name, value) where d.database_name = $2 and $3 = 'attached database' and x.value is not null
+    union all
+    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_extensions() e cross join lateral (values (1, 'What it does', e.description), (2, 'Version', e.extension_version), (3, 'Loaded', if(e.loaded, 'yes', 'no')), (4, 'File', e.install_path), (5, 'From', e.installed_from)) x(spot, name, value) where e.extension_name = $2 and $3 = 'extension' and x.value <> ''
+    union all
+    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_secrets() e cross join lateral (values (1, 'Kind', e.type), (2, 'Provider', e.provider), (3, 'Used for', array_to_string(e.scope, ', ')), (4, 'Kept', if(e.persistent, 'on this computer', 'until the file is closed'))) x(spot, name, value) where e.name = $2 and $3 = 'secret' and x.value <> ''
+    union all
+    select 7, 0, 'Definition', '', '', '', case
+        when $3 in ('table', 'view') then (select string_agg(rtrim(sql, ';') || ';', chr(10) || chr(10) order by spot, name) from (select 0 as spot, '' as name, sql from rel union all select 1, index_name, sql from ix union all select 2, trigger_name, sql from trg))
+            || coalesce((select chr(10) || chr(10) || string_agg(line, chr(10) order by spot) from (
+                select 0 as spot, 'comment on ' || kind || ' ' || $4 || ' is ''' || replace(comment, '''', '''''') || ''';' as line from rel where comment is not null
+                union all select c.column_index, 'comment on column ' || $4 || '."' || replace(c.column_name, '"', '""') || '" is ''' || replace(c.comment, '''', '''''') || ''';' from duckdb_columns() c join t on c.database_name = base and c.schema_oid = id where c.table_name = $2 and $3 = 'table' and c.comment is not null)), '')
+        when $3 = 'sequence' then (select sql from seq)
+        when $3 in ('macro', 'table macro') then (select 'create macro ' || $4 || string_agg('(' || array_to_string(parameters, ', ') || ') as ' || if($3 = 'macro', '', 'table ') || macro_definition, ', ' order by len(parameters)) || ';' from mac)
+        when $3 = 'enum' then (select 'create type ' || $4 || ' as enum (' || array_to_string(['''' || replace(l, '''', '''''') || '''' for l in labels], ', ') || ');' from typ)
+        else '' end, null
+) where section <> 'Suggestions' and rank < 7 or value <> '' or $3 = 'type' order by rank, spot, name
+"#
+
+/// Whether two parts of the name of a schema end here, and what they are.
+priv fn space_parts(schema: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    let inside = false
+    let at = 0u64
+    let from = 0u64
+    while at < schema.len() {
+        let b = schema.byte(at)
+        if b == '"' {
+            one.push(schema[from..at])
+            // Two of them inside of quotes stand for one.
+            if inside && at + 1 < schema.len() && schema.byte(at + 1) == '"' { one.push("\""); at += 1 } else { inside = !inside }
+            from = at + 1
+        } else if b == '.' && !inside {
+            one.push(schema[from..at])
+            out.push(move one)
+            one = ""
+            from = at + 1
+        }
+        at += 1
+    }
+    one.push(schema[from..schema.len()])
+    out.push(move one)
+    out
+}
+
+/// A schema the way it stands in SQL, in front of a name.
+pub fn space_in(kind: bloodql.db.Kind, schema: str) -> str {
+    if kind != .DuckDb { return name_in(kind, schema) }
+    let out: Vec<str> = []
+    for one in space_parts(schema) { out.push(quoted(one)) }
+    std.text.join(out, ".")
+}
+
+/// The same in text that people read, quoted only where it has to be.
+pub fn easy_space(kind: bloodql.db.Kind, schema: str) -> str {
+    if kind != .DuckDb { return easy_name(kind, schema) }
+    let out: Vec<str> = []
+    for one in space_parts(schema) { out.push(easy_name(kind, one)) }
+    std.text.join(out, ".")
+}
+
+priv fn duck_values(o: Object) -> Vec<Option<str>> { [.Some(o.schema.clone()), .Some(o.name.clone())] }
+
+priv fn duck_inside(o: Object) -> bloodql.db.Statement {
+    let values = duck_values(o)
+    values.push(.Some(o.kind.clone()))
+    values.push(.Some("${if o.schema == "" { "" } else { "${easy_space(.DuckDb, o.schema)}." }}${easy_name(.DuckDb, o.name)}"))
+    // What belongs to no schema still needs one row to start from.
+    if o.schema == "" { values[0] = .Some("main") }
+    bloodql.db.Statement { sql: "$DUCK_SPACE$DUCK_INSIDE", values: move values }
+}
+
+/// A type of its own says what it is made of only when it is asked for one of its values.
+priv fn duck_more(o: Object) -> Option<bloodql.db.Statement> {
+    if o.kind != "type" { return .None }
+    .Some(bloodql.db.Statement.of("select 'Definition', '', '', '', 'create type ${std.text.replace("${easy_space(.DuckDb, o.schema)}.${easy_name(.DuckDb, o.name)}", "'", "''")} as ' || typeof(cast(null as ${o.path(.DuckDb)})) || ';', null"))
+}
+
+/// DuckDB writes types in capitals. Names of fields and the values of an enum keep theirs.
+pub fn duck_type(text: str) -> str {
+    if !std.text.contains(text, "STRUCT(") && !std.text.contains(text, "UNION(") && !std.text.contains(text, "ENUM(") { return text.clone() }
+    let out = ""
+    // For every bracket that is open, whether its parts start with a name.
+    let named: Vec<bool> = []
+    let name_next = false
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        let from = at
+        if b == '\'' || b == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != b { at += 1 }
+            if at < text.len() { at += 1 }
+            out.push(text[from..at])
+            // A doubled quote goes on right behind.
+            if b == '"' && !(at < text.len() && text.byte(at) == '"') { name_next = false }
+            continue
+        }
+        if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' || b >= 128 {
+            while at < text.len() { let c = text.byte(at); if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c >= '0' && c <= '9' || c >= 128 { at += 1 } else { break } }
+            let word = text[from..at].clone()
+            if name_next { out.push(word); name_next = false } else {
+                out.push(std.text.lower(word))
+                if at < text.len() && text.byte(at) == '(' { named.push(word == "STRUCT" || word == "UNION"); name_next = named[named.len() - 1]; out.push("("); at += 1 }
+            }
+            continue
+        }
+        at += 1
+        if b == ')' && named.len() > 0 { named.truncate(named.len() - 1) }
+        if b == ',' && named.len() > 0 { name_next = named[named.len() - 1] }
+        out.push(text[from..at])
+    }
+    out
+}
+
+test "DUCK-03 a schema with several parts and a type with its own names are written right" {
+    let wrong = ""
+    for (schema, sql, easy) in [("main", "\"main\"", "main"), ("stock.cold", "\"stock\".\"cold\"", "stock.cold"), ("\"a.b\".Cold", "\"a.b\".\"Cold\"", "\"a.b\".\"Cold\""), ("\"o\"\"dd\"", "\"o\"\"dd\"", "\"o\"\"dd\"")] {
+        if space_in(.DuckDb, schema) != sql || easy_space(.DuckDb, schema) != easy { wrong.push("$schema gives ${space_in(.DuckDb, schema)} and ${easy_space(.DuckDb, schema)}\n") }
+    }
+    for (given, goes) in [("STRUCT(\"Big One\" INTEGER, Upper VARCHAR, low ENUM('It''s', 'B\"x'))[]", "struct(\"Big One\" integer, Upper varchar, low enum('It''s', 'B\"x'))[]"), ("MAP(VARCHAR, STRUCT(A DECIMAL(8,2), B TIMESTAMP WITH TIME ZONE))", "map(varchar, struct(A decimal(8,2), B timestamp with time zone))"), ("UNION(Num INTEGER, \"a\"\"B\" ENUM('X'))", "union(Num integer, \"a\"\"B\" enum('X'))"), ("decimal(8,2)", "decimal(8,2)")] {
+        if duck_type(given) != goes { wrong.push("$given gives ${duck_type(given)}\n") }
+    }
+    assert wrong == ""
+    // Every other database keeps a dot inside of the name.
+    assert space_in(.Postgres, "a.b") == "\"a.b\""
+}

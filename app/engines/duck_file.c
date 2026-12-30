@@ -74,6 +74,23 @@ static void *watch(void *nothing) {
     return nothing;
 }
 
+// Whether a file holds a database of DuckDB, which says so behind its first eight bytes. One that is open here is not touched,
+// because closing it again would take away the lock that keeps other programs out.
+uint32_t bql_duck_is(const uint8_t *text, uint64_t len) {
+    char *given = copy_bytes(text, len), *path = realpath(given, NULL);
+    free(given);
+    if (!path) return 0;
+    bool open = false;
+    pthread_mutex_lock(&files_lock);
+    for (DuckFile *f = files; f && !open; f = f->next) open = !strcmp(f->path, path);
+    char start[12] = "";
+    FILE *file = open ? NULL : fopen(path, "rb");
+    if (file) { open = fread(start, 1, sizeof start, file) == sizeof start && !memcmp(start + 8, "DUCK", 4); fclose(file); }
+    pthread_mutex_unlock(&files_lock);
+    free(path);
+    return open;
+}
+
 Duck *duck_join(Session *s) {
     Duck *d = calloc(1, sizeof *d);
     if (!d) abort();

@@ -259,12 +259,13 @@ pub fn is_bytes(kind: bloodql.db.Kind, column: str) -> bool {
         .MySql => std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary")
         .SqlServer => base == "binary" || base == "varbinary"
         .Trino => base == "varbinary"
+        .DuckDb => column == "blob"
         _ => false
     }
 }
 
 /// Whether a change has to know the type of a column. PostgreSQL before 12 writes more digits than are shown, so both sides are turned into text the same way.
-pub fn wants_type(kind: bloodql.db.Kind, column: str, server: u64) -> bool { kind == .SqlServer || is_bytes(kind, column) || is_vector(kind, column) || kind == .Postgres && bloodql.catalog.older(server, 120_000) }
+pub fn wants_type(kind: bloodql.db.Kind, column: str, server: u64) -> bool { kind == .SqlServer || kind == .DuckDb || is_bytes(kind, column) || is_vector(kind, column) || kind == .Postgres && bloodql.catalog.older(server, 120_000) }
 
 /// A value turned into text by the server itself.
 priv fn as_text(kind: bloodql.db.Kind, mark: str, column: str) -> str { if kind == .Postgres && column != "" { "format('%s', $mark::$column)" } else { mark.clone() } }
@@ -315,7 +316,7 @@ pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> 
     if !marked { return .None }
     let hex = if text == "0x" || text == "\\x" || text == "x''" { "" } else { let .Some(b) = bloodql.formats.bytes_of(text) else { return .None }; std.enc.hex_str(b) }
     // A server with old settings reads a backslash in quotes another way, so Postgres gets none.
-    .Some(match kind { .Postgres => "decode('$hex', 'hex')", .SqlServer => "0x$hex", _ => "x'$hex'" })
+    .Some(match kind { .Postgres => "decode('$hex', 'hex')", .SqlServer => "0x$hex", .DuckDb => "from_hex('$hex')", _ => "x'$hex'" })
 }
 
 /// A value of a statement as its column needs it, beside the statement or as bytes within it.
@@ -330,6 +331,11 @@ priv fn mark_of(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str
 /// login's language, but never those of a `datetime2`.
 priv fn as_column(kind: bloodql.db.Kind, mark: str, column: str) -> str {
     if kind == .Trino && column != "" { return trino_from(mark, column) }
+    if kind == .DuckDb && column != "" {
+        // As text, a list or a struct would lose the quotes inside of it.
+        if duck_nested(column) { return "cast(cast($mark as json) as $column)" }
+        return if among(plain_name(std.text.lower(column)), ["varchar", "enum"]) { mark.clone() } else { "cast($mark as $column)" }
+    }
     if kind == .SqlServer {
         let base = plain_name(std.text.lower(column))
         if base == "datetime" || base == "smalldatetime" { return "convert($base, convert(datetime2(7), $mark))" }
@@ -376,15 +382,23 @@ pub fn key_mark(kind: bloodql.db.Kind, mark: str, column: str, value: Option<str
 }
 
 pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, e: Edit) {
+    if kind == .DuckDb && e.store == ALL_OF_IT && e.keys.len() > 0 {
+        // Of rows that are alike in everything, one is as good as another, and only that one is touched.
+        sql.push(" where rowid = (select min(rowid) from ${e.path}")
+        for i in 0..e.keys.len() { sql.push("${if i == 0 { " where " } else { " and " }}${duck_same(mut values, e.keys[i], e.keys[i].old)}") }
+        sql.push(")")
+        return
+    }
     for i in 0..e.keys.len() {
         sql.push(if i == 0 { " where " } else { " and " })
         sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${bytes_literal(kind, e.keys[i].kind, e.keys[i].old) ?? key_mark(kind, place(mut values, kind, e.keys[i].old), e.keys[i].kind, e.keys[i].old.clone())}")
     }
-    if kind == .SqlServer && e.keys.len() == 0 { sql.push(" where 1 = 0") }
+    if (kind == .SqlServer || kind == .DuckDb) && e.keys.len() == 0 { sql.push(" where 1 = 0") }
     for p in e.parts {
         // Compared as text, since that is how it was read, and some types cannot be compared at all.
         // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
         let name = bloodql.catalog.name_in(kind, p.column)
+        if kind == .DuckDb { sql.push(" and ${duck_same(mut values, p, p.old)}"); continue }
         if e.documents() { sql.push(" and shown($name) is ${if p.old == .Some(UNSET.clone()) { "unset()" } else { place(mut values, kind, p.old) }}"); continue }
         if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
         // MySQL compares no vectors.
@@ -393,6 +407,41 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         let mark = place(mut values, kind, p.old)
         sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from ${if p.old is .None { mark.clone() } else { as_text(kind, mark, p.kind) }}" })
     }
+}
+
+/// What `store` says of a row in a DuckDB table without a key, which is found by everything that is in it.
+pub const ALL_OF_IT: str = "all"
+
+/// Whether a column of DuckDB holds this value, the way it was read. Its own order may take `ana` and `ANA` for the same, so text is
+/// compared byte for byte as well.
+priv fn duck_same(mut values: Vec<Option<str>>, p: Part, value: Option<str>) -> str {
+    let name = bloodql.catalog.name_in(.DuckDb, p.column)
+    if value is .None { return "$name is null" }
+    let mark = mark_of(mut values, .DuckDb, p.kind, value)
+    match plain_name(std.text.lower(p.kind)) {
+        "varchar" => "($name = $mark and encode($name) = encode($mark))"
+        "json" => "cast($name as varchar) = cast($mark as varchar)"
+        _ => "$name is not distinct from $mark"
+    }
+}
+
+/// Whether a type of DuckDB is made of others, such as `integer[]` or `struct(a integer)`.
+pub fn duck_nested(column: str) -> bool { std.text.ends_with(column, "]") || among(plain_name(std.text.lower(column)), ["struct", "map", "union", "tuple"]) }
+
+/// Whether a value inside of a type cannot be read back from JSON.
+priv fn duck_sealed(column: str) -> bool {
+    let low = std.text.lower(column)
+    for one in ["bit", "bignum", "geometry", "variant"] {
+        let at = 0u64
+        while at < low.len() {
+            let found = at + (std.text.find(low[at..low.len()], one) catch { _ => break })
+            at = found + one.len()
+            // A type stands behind a space or a bracket, and in front of a comma or a bracket. A name has its type behind it.
+            let starts = found == 0 || low.byte(found - 1) == ' ' || low.byte(found - 1) == '('
+            if starts && (at == low.len() || low.byte(at) == ',' || low.byte(at) == ')' || low.byte(at) == '[') { return true }
+        }
+    }
+    false
 }
 
 priv fn is_shape(base: str) -> bool { base == "geometry" || base == "geography" }
@@ -482,6 +531,7 @@ priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
     let name = bloodql.catalog.name_in(kind, p.column)
     if value == .Some(UNSET.clone()) { sql.push("shown($name) is unset()"); return }
     if value is .None { sql.push("$name is null"); return }
+    if kind == .DuckDb { sql.push(duck_same(mut values, p, value)); return }
     if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push(if is_vector(kind, p.kind) { "hex($name) = hex($bytes)" } else { "$name = $bytes" }); return }
     let mark = place(mut values, kind, value)
     if document { sql.push("(shown($name) is $mark or $name is $mark)"); return }
@@ -595,6 +645,8 @@ pub fn literal_for(kind: bloodql.db.Kind, column: str, value: Option<str>) -> st
         return "$shape::STGeomFromText(${literal(kind, .Some(text[at + 1..text.len()].clone()))}, ${text[5..at]})"
     }
     if kind == .Trino { return as_column(kind, literal(kind, .Some(bloodql.nested.placed(column, text))), column) }
+    // Anything else in quotes becomes what its column holds.
+    if kind == .DuckDb && !duck_nested(column) { return plain }
     let far = as_column(kind, plain, column)
     // With a T between the day and the time they are read alike everywhere, and that is easier to read.
     if far != plain && (text.len() == 19 || (text.len() == 23 && text.byte(19) == '.')) && text.byte(10) == ' ' && text.byte(4) == '-' && text.byte(13) == ':' && text.byte(16) == ':' { return literal(kind, .Some("${text[0..10]}T${text[11..text.len()]}")) }
@@ -645,6 +697,7 @@ pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     if kind == .Trino {
         if std.text.starts_with(name, "interval") || among(plain_name(name), ["hyperloglog", "p4hyperloglog", "setdigest", "qdigest", "tdigest", "geometry", "sphericalgeography", "kdbtree", "bingtile", "color", "function", "variant"]) { return .Some("Values of this type cannot be edited yet.") }
     }
+    if kind == .DuckDb && (plain_name(name) == "variant" || plain_name(name) == "aggregate_state" || duck_nested(name) && duck_sealed(name)) { return .Some("Values of this type cannot be edited yet.") }
     // SQLite would quietly turn a number into text here.
     if kind == .Sqlite && (name == "" || name == "any") { return .Some("This column has no type, so its values cannot be edited safely yet.") }
     .None
@@ -688,7 +741,7 @@ pub fn wrong(kind: bloodql.db.Kind, column: str, value: str, shorter: bool = fal
         if among(name, ["date", "datetime", "datetime2", "smalldatetime", "datetimeoffset", "time"]) { return .Some("SQL Server would store a date in 1900, or midnight, for an empty value. Type a value, or use null.") }
     }
     let body: view str = if std.text.starts_with(text, "-") || std.text.starts_with(text, "+") { text[1..text.len()] } else { text }
-    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint", "int16", "int32", "int64", "int128", "int256", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256"]) {
+    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint", "int16", "int32", "int64", "int128", "int256", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256", "hugeint", "uhugeint", "utinyint", "usmallint", "uinteger", "ubigint"]) {
         if digits(body) { return .None }
         return .Some("This column only takes whole numbers.")
     }

@@ -1,0 +1,387 @@
+/// How a table of DuckDB gets another shape. Some changes are made in place. While an index or a trigger hangs on the table many of
+/// them are refused, so those go first and come back at the end. What DuckDB cannot change at all, such as a rule, needs the table
+/// written again. All of it is one transaction, so either everything is done or nothing.
+namespace bloodql.changes
+
+/// Which changes are taken care of already, and what still has to run behind all others.
+struct Duck { done: Vec<bool> = [], after: Vec<(u64, str)> = [] }
+
+/// A piece of SQL without spaces, quotes and capital letters, for comparing two ways to write the same.
+priv fn bare_sql(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() { let b = text.byte(i); if b != ' ' && b != '"' && b != '\n' && b != '\t' && b != ';' { out.push(text[i..i + 1]) } }
+    std.text.lower(out)
+}
+
+/// The script without one of the definitions between its brackets. None when it is the only one.
+priv fn without(s: str, all: [bloodql.ddl.Span], i: u64) -> Option<str> {
+    if all.len < 2 { return .None }
+    .Some(if i > 0 { "${s[0..all[i - 1].to]}${s[all[i].to..s.len()]}" } else { "${s[0..all[0].from]}${s[all[1].from..s.len()]}" })
+}
+
+/// The script without a rule, which is written as the page about the table shows it, such as `unique (name)`.
+fn duck_without_rule(s: str, rule: str) -> Option<str> {
+    let want = bare_sql(rule)
+    let all = bloodql.ddl.definitions(s)
+    for i in 0..all.len() {
+        let has = bare_sql(s[all[i].from..all[i].to])
+        if has == want || std.text.starts_with(want, "check") && has == "check(${want[5..want.len()]})" { return without(s, all, i) }
+    }
+    // A key or a unique rule over one column stands in the column itself.
+    let word = if std.text.starts_with(want, "primarykey(") { "primary" } else if std.text.starts_with(want, "unique(") { "unique" } else { return .None }
+    let open = std.text.find(rule, "(") catch { _ => return .None }
+    let .Some(d) = bloodql.ddl.column(s, bloodql.ddl.plain(std.text.trim(rule[open + 1..rule.len() - 1]).clone())) else { return .None }
+    let text = s[d.from..d.to].clone()
+    let .Some(at) = bloodql.ddl.clause(text, [word.clone()]) else { return .None }
+    let end = if word == "primary" { bloodql.ddl.token(text, at.to).to } else { at.to }
+    .Some("${s[0..d.from]}${std.text.trim("${std.text.trim(text[0..at.from])} ${std.text.trim(text[end..text.len()])}")}${s[d.to..s.len()]}")
+}
+
+/// The statements of a script behind the one that makes the table, with the first word that says what they make.
+fn duck_rest(script: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let all = bloodql.editor.statements(script, .DuckDb)
+    for i in 1..all.len() {
+        let text = std.text.trim(script[all[i].from..all[i].to]).clone()
+        let at = bloodql.ddl.token(text, 0)
+        let what = std.text.lower(text[at.from..at.to])
+        // `create unique index` and `create trigger`.
+        while what == "create" || what == "unique" || what == "or" || what == "replace" { at = bloodql.ddl.token(text, at.to); if at.to == at.from { break }; what = std.text.lower(text[at.from..at.to]) }
+        if what == "index" || what == "trigger" || what == "comment" { out.push((what, text)) }
+    }
+    out
+}
+
+/// The name behind the word `index` or `trigger`, the way it is without quotes.
+priv fn duck_called(text: str, what: str) -> str {
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return "" }
+        at = t.to
+        if std.text.lower(text[t.from..t.to]) == what { let name = bloodql.ddl.token(text, at); return bloodql.ddl.plain(text[name.from..name.to].clone()) }
+    }
+}
+
+/// The same text with other names for columns. A word before a bracket is a function and one behind `as` a type, so they stay.
+priv fn duck_renamed(text: str, from: u64, names: [(str, str)]) -> str {
+    if names.len == 0 { return text.clone() }
+    let out = text[0..from].clone()
+    let kept = from
+    let at = from
+    let before = ""
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { break }
+        at = t.to
+        let word = std.text.lower(text[t.from..t.to])
+        // What comes behind it are the columns of another table.
+        if word == "references" { break }
+        let next = bloodql.ddl.token(text, at)
+        let called = next.to > next.from && text.byte(next.from) == '('
+        if before != "as" && !called && text.byte(t.from) != '\'' {
+            for (was, now) in names { if bloodql.ddl.plain(text[t.from..t.to].clone()) == was { out.push("${text[kept..t.from]}${bloodql.catalog.quoted(now)}"); kept = t.to; break } }
+        }
+        before = word.clone()
+    }
+    out.push(text[kept..text.len()])
+    out
+}
+
+/// Behind a name that can have several parts, such as `stock.boxes`.
+priv fn past_name(text: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        at = bloodql.ddl.token(text, at).to
+        if at >= text.len() || text.byte(at) != '.' { return at }
+        at += 1
+    }
+}
+
+/// An index, a trigger or a note for a table that is called `path` now, and whose columns may have other names.
+priv fn duck_moved(text: str, what: str, path: str, names: [(str, str)]) -> str {
+    let at = 0u64
+    let on = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return text.clone() }
+        at = t.to
+        if std.text.lower(text[t.from..t.to]) == "on" { on = t.to; break }
+    }
+    if what == "comment" {
+        // `comment on column path.name is` and `comment on table path is`.
+        let of = bloodql.ddl.token(text, on)
+        let end = past_name(text, of.to)
+        if std.text.lower(text[of.from..of.to]) != "column" { return "comment on table $path${text[end..text.len()]}" }
+        return "comment on column $path.${bloodql.catalog.quoted(now_called(duck_noted(text), names))}${text[end..text.len()]}"
+    }
+    at = past_name(text, on)
+    if what != "index" { return "${text[0..on]} $path${text[at..text.len()]}" }
+    let out = "${text[0..on]} $path"
+    let more = out.len()
+    out.push(text[at..text.len()])
+    duck_renamed(out, more, names)
+}
+
+/// The column that a note belongs to, or nothing for a note about the table.
+priv fn duck_noted(text: str) -> str {
+    let on = bloodql.ddl.token(text, bloodql.ddl.token(text, 0).to)
+    let of = bloodql.ddl.token(text, on.to)
+    if std.text.lower(text[of.from..of.to]) != "column" { return "" }
+    let end = past_name(text, of.to)
+    let at = of.to
+    loop { let t = bloodql.ddl.token(text, at); if t.to >= end || t.to == t.from { return bloodql.ddl.plain(text[t.from..t.to].clone()) }; at = t.to }
+}
+
+priv fn now_called(name: str, names: [(str, str)]) -> str {
+    for (was, now) in names { if was == name { return now.clone() } }
+    name.clone()
+}
+
+/// Whether a definition speaks of a column.
+priv fn speaks_of(text: str, name: str) -> bool {
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return false }
+        at = t.to
+        if bloodql.ddl.plain(text[t.from..t.to].clone()) == name { return true }
+    }
+}
+
+priv fn is_rule(text: str) -> bool {
+    let t = bloodql.ddl.token(text, 0)
+    let word = std.text.lower(text[t.from..t.to])
+    word == "primary" || word == "unique" || word == "check" || word == "foreign" || word == "constraint"
+}
+
+/// Whether a rule or a computed column speaks of this column, or it has a rule of its own.
+priv fn duck_ruled(s: str, name: str) -> bool {
+    for d in bloodql.ddl.definitions(s) {
+        let text = s[d.from..d.to].clone()
+        if is_rule(text) { if speaks_of(text, name) { return true }; continue }
+        let first = bloodql.ddl.token(text, 0)
+        if bloodql.ddl.plain(text[first.from..first.to].clone()) == name { if bloodql.ddl.clause(text, ["primary", "unique", "references", "check"]) is .Some(_) { return true }; continue }
+        if bloodql.ddl.clause(text, ["generated"]) is .Some(_) && speaks_of(text[first.to..text.len()].clone(), name) { return true }
+    }
+    false
+}
+
+/// The tables that this one links to, written the way the script has them.
+priv fn duck_links(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in bloodql.ddl.definitions(s) {
+        let text = s[d.from..d.to].clone()
+        if bloodql.ddl.clause(text, ["references"]) is .Some(r) { out.push(std.text.trim(text[r.to..past_name(text, r.to)]).clone()) }
+    }
+    out
+}
+
+/// Whether DuckDB makes this change only in a table that is written again.
+fn duck_anew(c: Change, bound: bool) -> bool {
+    let s = bloodql.ddl.first(c.script)
+    match c.what {
+        .DropRule => true
+        .AddRule => c.kind == "check" || c.kind == "foreign key"
+        .Kind => bound || duck_ruled(s, c.name)
+        // It counts the columns behind the one that goes, and gives up when any of them has a key.
+        .DropColumn => { let low = std.text.lower(s); bound || duck_ruled(s, c.name) || std.text.contains(low, "primary key") || std.text.contains(low, " unique") }
+        .NameColumn => {
+            for d in bloodql.ddl.definitions(s) { let text = s[d.from..d.to].clone(); if bloodql.ddl.clause(text, ["references"]) is .Some(_) && speaks_of(text, c.name) { return true } }
+            false
+        }
+        // The table at the other end of a link would go on looking for the old name, and never let go of a row again.
+        .NameTable => duck_links(s).len() > 0
+        _ => false
+    }
+}
+
+/// Whether more than notes hangs on a table.
+fn duck_bound(script: str) -> bool {
+    for (what, _) in duck_rest(script) { if what != "comment" { return true } }
+    false
+}
+
+/// What has to run before all other changes. `out` gets it, or the reason why it cannot be done.
+fn duck_first(all: [Change], mut out: Plan) -> Duck {
+    let duck = Duck {}
+    for _ in all { duck.done.push(false) }
+    let met: Vec<str> = []
+    for i in 0..all.len {
+        let path = all[i].path(.DuckDb)
+        let seen = false
+        for one in met { if one == path { seen = true } }
+        if all[i].what == .Right || seen { continue }
+        met.push(path.clone())
+        let bound = duck_bound(all[i].script)
+        let gone = false
+        let anew = false
+        let moves = false
+        let goal = path.clone()
+        let names: Vec<(str, str)> = []
+        for c in all {
+            if c.path(.DuckDb) != path { continue }
+            if c.what == .DropTable { gone = true }
+            if duck_anew(c, bound) { anew = true }
+            if c.what == .Kind || c.what == .Required || c.what == .NameColumn || c.what == .NameTable || c.what == .AddRule || c.what == .DropColumn { moves = true }
+            if c.what == .NameColumn { names.push((c.name.clone(), c.to.clone())) }
+            if c.what == .NameTable { goal = path_of(.DuckDb, c.schema, c.to) }
+        }
+        if gone { continue }
+        if anew { duck_write(all, i, path, goal, names, mut duck, mut out); if out.problem != "" { return duck }; continue }
+        if bound && moves {
+            for (what, text) in duck_rest(all[i].script) {
+                if what == "comment" { continue }
+                let name = duck_called(text, what)
+                out.add(i, if what == "index" { "drop index ${duck_beside(all[i], name)}" } else { "drop trigger ${bloodql.catalog.quoted(name)} on $path" })
+                if !duck_dropped(all, path, what, name, mut duck) { duck.after.push((i, duck_moved(text, what, goal, names))) }
+            }
+        }
+        // An index holds the name of its table, so a new one comes when that is settled.
+        for k in 0..all.len { if all[k].what == .AddIndex && all[k].path(.DuckDb) == path { duck.done[k] = true; duck.after.push((k, duck_index(all[k], goal, names))) } }
+    }
+    duck
+}
+
+/// A name in the schema of the table.
+priv fn duck_beside(c: Change, name: str) -> str { path_of(.DuckDb, c.schema, name) }
+
+priv fn duck_index(c: Change, goal: str, names: [(str, str)]) -> str {
+    let list = ""
+    for one in c.columns { if list != "" { list.push(", ") }; list.push(bloodql.catalog.name_in(.DuckDb, now_called(one, names))) }
+    "create ${if c.on { "unique " } else { "" }}index ${bloodql.catalog.name_in(.DuckDb, c.name)} on $goal ($list)"
+}
+
+/// Whether an index or a trigger is among what goes. Then it is simply not made again.
+priv fn duck_dropped(all: [Change], path: str, what: str, name: str, mut duck: Duck) -> bool {
+    let found = false
+    for k in 0..all.len {
+        if all[k].path(.DuckDb) != path || all[k].name != name || !(what == "index" && all[k].what == .DropIndex || what == "trigger" && all[k].what == .DropTrigger) { continue }
+        duck.done[k] = true
+        found = true
+    }
+    found
+}
+
+/// Writes a table again with everything that changes about it. Its rows wait in a temporary table, because the new one has to
+/// have its name from the start: a link remembers the name that a table was made with.
+priv fn duck_write(all: [Change], first: u64, path: str, goal: str, names: [(str, str)], mut duck: Duck, mut out: Plan) {
+    let c: view Change = all[first]
+    let s = bloodql.ddl.first(c.script)
+    let kinds: std.Map<str, str> = std.Map.new()
+    let gone: Vec<str> = []
+    let fresh: Vec<str> = []
+    let notes: Vec<(u64, str)> = []
+    let empty = false
+    for step in ORDER {
+        for i in 0..all.len {
+            let one: view Change = all[i]
+            if one.what != step || one.path(.DuckDb) != path { continue }
+            let next: Option<str> = match step {
+                .Kind | .Required | .Default => bloodql.ddl.with_column(s, one.name, wish(one))
+                .DropRule => duck_without_rule(s, one.before)
+                .AddRule => bloodql.ddl.with_rule(s, rule_text(one, [], .DuckDb))
+                .DropColumn => {
+                    let found: Option<str> = .None
+                    let list = bloodql.ddl.definitions(s)
+                    if bloodql.ddl.column(s, one.name) is .Some(d) { for k in 0..list.len() { if list[k].from == d.from { found = without(s, list, k) } } }
+                    found
+                }
+                _ => .Some(s.clone())
+            }
+            let .Some(now) = next else {
+                out.problem = if step == .DropColumn { "A table needs at least one column, so ${one.name} has to stay." } else { "${one.name} was not found in the script of ${one.table}." }
+                out.at = i
+                return
+            }
+            s = now.clone()
+            match step {
+                .Kind => { kinds.insert(one.name.clone(), one.to.clone()) }
+                .DropColumn => gone.push(one.name.clone())
+                .EmptyTable => { empty = true }
+                .Note => notes.push((i, "comment on column $goal.${bloodql.catalog.name_in(.DuckDb, now_called(one.name, names))} is ${if one.to == "" { "null" } else { note(.DuckDb, one.to) }}"))
+                .AddColumn => {
+                    let name = bloodql.catalog.name_in(.DuckDb, one.name)
+                    fresh.push("$name ${one.kind}${if one.on { " not null" } else { "" }}${if one.default != "" { " default ${one.default}" } else { "" }}")
+                    if one.to != "" { notes.push((i, "comment on column $goal.$name is ${note(.DuckDb, one.to)}")) }
+                }
+                _ => {}
+            }
+            // What goes with the table is left to `duck_dropped`, and is a change of its own when the script does not have it.
+            if step != .DropIndex && step != .DropTrigger { duck.done[i] = true }
+        }
+    }
+    for link in duck_links(s) {
+        if link == path || bare_sql(link) == bare_sql(path) || bare_sql(link) == bare_sql(c.table) {
+            out.problem = "${c.table} links to itself. DuckDB cannot write such a table again, so take that rule away first."
+            out.at = first
+            return
+        }
+    }
+    let parts: Vec<str> = []
+    let rules: Vec<str> = []
+    let into = ""
+    let from = ""
+    let back = ""
+    for d in bloodql.ddl.definitions(s) {
+        let text = s[d.from..d.to].clone()
+        if is_rule(text) { rules.push(duck_renamed(text, bloodql.ddl.token(text, 0).to, names)); continue }
+        let t = bloodql.ddl.token(text, 0)
+        let name = bloodql.ddl.plain(text[t.from..t.to].clone())
+        let now = bloodql.catalog.name_in(.DuckDb, now_called(name, names))
+        let computed = bloodql.ddl.clause(text, ["generated"])
+        // Behind the type only an expression can speak of other columns.
+        let more = match bloodql.ddl.clause(text, ["generated", "default", "check"]) { .Some(at) => duck_renamed(text, at.from, names), .None => text.clone() }
+        parts.push("$now${more[t.to..more.len()]}")
+        if computed is .Some(_) { continue }
+        if into != "" { into.push(", "); from.push(", "); back.push(", ") }
+        let was = bloodql.catalog.name_in(.DuckDb, name)
+        into.push(now)
+        from.push(was)
+        back.push(match kinds.lookup(name) { .Some(k) => "cast($was as $k)", .None => was.clone() })
+    }
+    for one in fresh { parts.push(one.clone()) }
+    for one in rules { parts.push(one.clone()) }
+    let keeps = bloodql.catalog.quoted("bloodql keeps ${c.table}")
+    if !empty { out.add(first, "create temp table $keeps as\nselect $from from $path") }
+    out.add(first, "drop table $path")
+    out.add(first, "create table $goal (\n    ${std.text.join(parts, ",\n    ")}\n)")
+    if !empty {
+        out.add(first, "insert into $goal ($into)\nselect $back from temp.$keeps")
+        out.add(first, "drop table temp.$keeps")
+    }
+    for (what, text) in duck_rest(c.script) {
+        let lost = false
+        for one in gone { if what == "comment" && duck_noted(text) == one || what == "index" && speaks_of(text[past_name(text, duck_on(text))..text.len()].clone(), one) { lost = true } }
+        if what != "comment" && duck_dropped(all, path, what, duck_called(text, what), mut duck) || lost { continue }
+        out.add(first, duck_moved(text, what, goal, names))
+    }
+    for (i, sql) in notes { out.add(i, sql) }
+    for k in 0..all.len { if all[k].what == .AddIndex && all[k].path(.DuckDb) == path { out.add(k, duck_index(all[k], goal, names)) } }
+}
+
+/// Behind the word `on` of an index.
+priv fn duck_on(text: str) -> u64 {
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return at }
+        at = t.to
+        if std.text.lower(text[t.from..t.to]) == "on" { return at }
+    }
+}
+
+test "DUCK-05 a rule leaves the script of a table, wherever it stands" {
+    let s = "CREATE TABLE coffees(id BIGINT DEFAULT(nextval('n')) PRIMARY KEY, maker INTEGER, \"name\" VARCHAR NOT NULL UNIQUE, price DECIMAL(8,2), FOREIGN KEY (maker) REFERENCES makers(id), CHECK((price > 0)), UNIQUE(maker, \"name\"))"
+    let wrong = ""
+    for (rule, gone, stays) in [("check (price > 0)", "CHECK", "FOREIGN KEY"), ("foreign key (maker) references makers(id)", "FOREIGN", "CHECK((price > 0))"), ("unique (maker, name)", "UNIQUE(maker", "\"name\" VARCHAR NOT NULL UNIQUE"), ("unique (name)", "NOT NULL UNIQUE", "UNIQUE(maker, \"name\")"), ("primary key (id)", "PRIMARY", "id BIGINT DEFAULT(nextval('n')), maker")] {
+        let .Some(now) = duck_without_rule(s, rule) else { wrong.push("$rule was not found\n"); continue }
+        if std.text.contains(now, gone) || !std.text.contains(now, stays) || !std.text.ends_with(now, ")") { wrong.push("$rule leaves $now\n") }
+    }
+    if duck_without_rule(s, "check (price > 1)") is .Some(_) { wrong.push("a rule that is not there\n") }
+    assert wrong == ""
+    let names = [("name", "title"), ("maker", "by"), ("lower", "up")]
+    assert duck_moved("CREATE UNIQUE INDEX \"Odd on\" ON stock.\"we ird\"((lower(\"name\")), maker, size)", "index", "\"b\".\"t\"", names) == "CREATE UNIQUE INDEX \"Odd on\" ON \"b\".\"t\"((lower(\"title\")), \"by\", size)"
+    assert duck_moved("comment on column stock.\"we ird\".\"name\" is 'on name'", "comment", "t", names) == "comment on column t.\"title\" is 'on name'"
+    assert duck_moved("comment on table stock.x is 'name'", "comment", "t", names) == "comment on table t is 'name'"
+}

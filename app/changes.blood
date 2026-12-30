@@ -69,13 +69,15 @@ pub fn keeps_history(script: str) -> bool {
 pub struct Plan { pub work: Vec<bloodql.db.Statement> = [], pub of: Vec<u64> = [], pub mode: bloodql.db.Mode = .Whole, pub problem: str = "", pub at: u64 = 0 }
 
 /// The order changes run in, so each finds the names it knows.
-priv const ORDER: [What; 16] = [.Kind, .Required, .Default, .Note, .DropTrigger, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .AddRule, .EmptyTable, .DropTable, .NameTable, .Right]
+const ORDER: [What; 16] = [.Kind, .Required, .Default, .Note, .DropTrigger, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .AddRule, .EmptyTable, .DropTable, .NameTable, .Right]
 
 priv fn in_script(w: What) -> bool { w == .Kind || w == .Required || w == .Default || w == .Note || w == .AddRule }
 
-pub fn Change.path(c: Change, kind: bloodql.db.Kind) -> str {
-    let name = bloodql.catalog.name_in(kind, c.table)
-    let schema = if c.schema == "" && kind == .SqlServer { "dbo" } else { c.schema.clone() }
+pub fn Change.path(c: Change, kind: bloodql.db.Kind) -> str { path_of(kind, c.schema, c.table) }
+
+fn path_of(kind: bloodql.db.Kind, in_schema: str, table: str) -> str {
+    let name = bloodql.catalog.name_in(kind, table)
+    let schema = if in_schema == "" && kind == .SqlServer { "dbo" } else { in_schema.clone() }
     if schema == "" { name } else { "${bloodql.catalog.space_in(kind, schema)}.$name" }
 }
 
@@ -96,9 +98,9 @@ pub fn whole(text: str) -> bool {
     }
 }
 
-priv fn note(kind: bloodql.db.Kind, text: str) -> str { bloodql.edits.literal(kind, .Some(text.clone())) }
+fn note(kind: bloodql.db.Kind, text: str) -> str { bloodql.edits.literal(kind, .Some(text.clone())) }
 
-priv fn wish(c: Change) -> bloodql.ddl.Wish {
+fn wish(c: Change) -> bloodql.ddl.Wish {
     match c.what {
         .Kind => bloodql.ddl.Wish { kind: .Some(c.to.clone()) }
         .Required => bloodql.ddl.Wish { required: .Some(c.on) }
@@ -144,7 +146,7 @@ priv fn wrong(c: Change, kind: bloodql.db.Kind) -> str {
 }
 
 /// The part of a statement that holds a new rule.
-priv fn rule_text(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
+fn rule_text(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
     let list = names(c, all, kind)
     let body = match c.kind {
         "check" => "check (${c.to})"
@@ -155,7 +157,7 @@ priv fn rule_text(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
 }
 
 /// The columns a change is about, with commas between. One renamed in the same go already has its new name.
-priv fn names(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
+fn names(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
     let list = ""
     for one in c.columns {
         if list != "" { list.push(", ") }
@@ -257,6 +259,9 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind, server: u64 = 0) -> str {
         .Sqlite => if c.what == .Kind || c.what == .Required || c.what == .Default || c.what == .AddRule { "$t is written again with its new shape, in one go." } else { "" }
         // What it costs is up to the database behind it. A lake only writes it down.
         .Trino => ""
+        .DuckDb => {
+            if duck_anew(c, duck_bound(c.script)) { "$t is written again with its new shape, in one go." } else { "" }
+        }
         .SqlServer => match c.what {
             .Kind | .Required | .AddIndex | .AddRule => "This may block other work on $t while SQL Server checks or changes the table."
             _ => ""
@@ -271,11 +276,13 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind, server: u64 = 0) -> str {
 
 /// Turns waiting changes into statements. Nothing runs here.
 pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
-    let out = Plan { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
+    let out = Plan { mode: if kind == .Postgres || kind == .SqlServer || kind == .DuckDb { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
     for i in 0..all.len {
         let why = wrong(all[i], kind)
         if why != "" { return Plan { problem: why, at: i } }
     }
+    let duck = if kind == .DuckDb { duck_first(all, mut out) } else { Duck {} }
+    if out.problem != "" { return out }
     // Several changes to one column build on each other, so the script moves along.
     let scripts: Vec<(str, str)> = []
     // SQLite writes a new rule into the script together with other changes to it, before columns get new names.
@@ -288,7 +295,7 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
     for step in order {
         for i in 0..all.len {
             let c: view Change = all[i]
-            if c.what != step { continue }
+            if c.what != step || kind == .DuckDb && duck.done[i] { continue }
             let path = c.path(kind)
             if in_script(step) && (kind == .Sqlite || kind == .MySql) {
                 let k = scripts.len()
@@ -340,12 +347,12 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                 }
                 .Note => out.add(i, if kind == .SqlServer { sqlserver_note(sqlserver_place(c), c.name, c.before, c.to) } else if kind == .ClickHouse { "alter table $path comment column $name ${note(kind, c.to)}" } else { "comment on column $path.$name is ${if c.to == "" { "null" } else { note(kind, c.to) }}" })
                 .DropIndex => out.add(i, match kind {
-                    .Postgres => "drop index ${if c.gently { "concurrently " } else { "" }}${bloodql.catalog.space_in(kind, c.schema)}.$name"
+                    .Postgres | .DuckDb => "drop index ${if c.gently { "concurrently " } else { "" }}${path_of(kind, c.schema, c.name)}"
                     .Sqlite => "drop index $name"
                     .MySql | .SqlServer => "drop index $name on $path"
                     _ => "alter table $path drop index $name"
                 })
-                .DropTrigger => out.add(i, match kind { .Postgres => "drop trigger $name on $path", .MySql => "drop trigger ${bloodql.catalog.space_in(kind, c.schema)}.$name", .SqlServer => "drop trigger ${bloodql.catalog.name_in(kind, if c.schema == "" { "dbo" } else { c.schema.clone() })}.$name", _ => "drop trigger $name" })
+                .DropTrigger => out.add(i, match kind { .Postgres | .DuckDb => "drop trigger $name on $path", .MySql => "drop trigger ${bloodql.catalog.space_in(kind, c.schema)}.$name", .SqlServer => "drop trigger ${bloodql.catalog.name_in(kind, if c.schema == "" { "dbo" } else { c.schema.clone() })}.$name", _ => "drop trigger $name" })
                 // A period of MariaDB is listed among the rules, and goes by a word of its own.
                 .DropRule => out.add(i, if kind == .MySql && std.text.contains(c.script, "PERIOD FOR $name (") { "alter table $path drop period for $name" } else { "alter table $path drop constraint $name" })
                 .DropColumn => out.add(i, "alter table $path drop column $name")
@@ -361,7 +368,7 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                     if c.default != "" && kind != .Trino { sql.push(" default ${bloodql.ddl.start_of(kind, c.kind, c.default)}") }
                     if c.to != "" && (kind == .MySql || kind == .ClickHouse || kind == .Trino) { sql.push(" comment ${note(kind, c.to)}") }
                     out.add(i, sql)
-                    if c.to != "" && kind == .Postgres { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
+                    if c.to != "" && (kind == .Postgres || kind == .DuckDb) { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
                     if c.to != "" && kind == .SqlServer { out.add(i, sqlserver_note(sqlserver_place(c), c.name, "", c.to)) }
                 }
                 .AddIndex => {
@@ -381,6 +388,7 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
             }
         }
     }
+    for (i, sql) in duck.after { out.add(i, sql) }
     // MariaDB refuses to change a table with history until it hears that the old rows may change with it.
     if kind == .MySql {
         for k in 0..out.work.len() {
@@ -444,7 +452,7 @@ pub fn sql_server_rename(path: str, name: str, what: str) -> str {
     "exec sys.sp_rename ${note(.SqlServer, path)}, ${note(.SqlServer, name)}, ${note(.SqlServer, what)}"
 }
 
-priv fn Plan.add(mut p: Plan, i: u64, sql: str) {
+fn Plan.add(mut p: Plan, i: u64, sql: str) {
     p.work.push(bloodql.db.Statement { sql: sql.clone() })
     p.of.push(i)
 }

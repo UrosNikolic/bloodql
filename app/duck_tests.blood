@@ -203,3 +203,91 @@ test "DUCK-04 everything in a DuckDB file is listed, and says what it is" {
         assert wrong == ""
     }
 }
+
+/// The script of a table, the way its page shows it.
+priv fn duck_script(session: u64, table: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let one = bloodql.catalog.Object { schema: "main", name: table.clone(), kind: "table", form: .Table }
+    assert bloodql.db.run(session, 1, .Read, 1000, [bloodql.catalog.inside_statement(.DuckDb, one, .Own)])
+    let done = bloodql.db.wait_for(session, 1, 20000)
+    let out = ""
+    for f in bloodql.catalog.facts(done.handle, done.rows) { if f.section == "Definition" { out = f.value.clone() } }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+@tag("lab")
+test "DUCK-06 a table of DuckDB takes every change, also with an index, a trigger or a rule in the way" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("changes")
+        let wrong = ""
+        for sql in [
+            "create table seen(id integer, what varchar)", "create table far(id integer primary key)", "insert into far values (1), (2), (3)",
+            "create table t(id integer primary key, \"a b\" varchar, c varchar default 'x', d integer not null, e integer check (e > 0), f varchar unique, g integer generated always as (d * 2) virtual, up integer, foreign key (up) references far(id), check (d < 100))",
+            "insert into t(id, \"a b\", d, e, f) values (1, '5', 1, 1, 'one'), (2, '6', 2, 2, 'two')", "update t set up = 1 where id = 2",
+            "create index by_c on t(c, \"a b\")", "create trigger tell after insert on t referencing new table as n for each statement insert into seen select id, c from n", "comment on column t.d is 'a day'",
+        ] { let said = duck_sql(s, .Plain, sql); if std.text.starts_with(said, "failed") { wrong.push("$sql gives $said\n") } }
+        let steps: Vec<(str, Vec<bloodql.changes.Change>)> = []
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Kind, name: "a b", to: "integer" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .NameColumn, name: "a b", to: "num" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Default, name: "c", to: "'new'" })
+            steps.push(("another type, a new name and a default", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Required, name: "num", on: true })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Required, name: "d" })
+            steps.push(("a column that must be filled and one that may be empty", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropRule, name: "t_check", before: "check ((e > 0))" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddRule, name: "small", kind: "check", to: "id < 1000" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddRule, name: "there", kind: "foreign key", columns: ["id"], to: "far(id)" })
+            steps.push(("a rule that goes and two that come", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropColumn, name: "f" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddColumn, name: "h", kind: "integer", default: "7", on: true, to: "It's new" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddIndex, name: "by_h", columns: ["h"] })
+            steps.push(("a column that goes, a new one and a new index on it", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropIndex, name: "by_c" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropTrigger, name: "tell" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .NameTable, to: "New t" })
+            steps.push(("the index and the trigger go, the table gets a name", move list))
+        }
+        for (name, list) in steps {
+            let script = duck_script(s, "t")
+            let all: Vec<bloodql.changes.Change> = []
+            for one in list { let c = one.clone(); c.script = script.clone(); all.push(move c) }
+            let p = bloodql.changes.plan(all, .DuckDb)
+            if p.problem != "" { wrong.push("$name: ${p.problem}\n"); continue }
+            assert bloodql.db.run(s, 1, p.mode, 0, p.work)
+            let done = bloodql.db.wait_for(s, 1, 20000)
+            if done.status != .Ok { wrong.push("$name: ${done.failure.message}\n"); for w in p.work { wrong.push("    ${w.sql}\n") } }
+            bloodql.db.Engines.free(done.handle)
+        }
+        let want = r#"CREATE TABLE "New t"(id INTEGER PRIMARY KEY, num INTEGER NOT NULL, c VARCHAR DEFAULT('new'), d INTEGER, e INTEGER, g INTEGER GENERATED ALWAYS AS((d * 2)), up INTEGER, h INTEGER DEFAULT(7) NOT NULL, FOREIGN KEY (up) REFERENCES far(id), CHECK((d < 100)), CHECK((id < 1000)), FOREIGN KEY (id) REFERENCES far(id));
+
+CREATE INDEX by_h ON "New t"(h);
+
+comment on column main."New t"."d" is 'a day';
+comment on column main."New t"."h" is 'It''s new';"#
+        let end = duck_script(s, "New t")
+        if end != want { wrong.push("in the end\n$end") }
+        let rows = duck_sql(s, .Read, "from \"New t\" order by id")
+        if rows != "2; 1 5 x 1 1 2 NULL 7; 2 6 x 2 2 4 1 7" { wrong.push("$rows\n") }
+        // The table that was linked to still knows who links to it, under the name it has now.
+        for (sql, says) in [("delete from far where id = 1", "still referenced"), ("delete from far where id = 3", "changed 1"), ("drop table \"New t\"", "changed 0"), ("delete from far where id = 1", "changed 1"), ("drop table far", "changed 0")] { let said = duck_sql(s, .Plain, sql); if !std.text.contains(said, says) { wrong.push("$sql gives $said\n") } }
+        let own = bloodql.changes.Change { connection: "x", table: "tree", what: .NameTable, to: "trees", script: "CREATE TABLE tree(id INTEGER PRIMARY KEY, up INTEGER, FOREIGN KEY (up) REFERENCES tree(id));" }
+        if !std.text.starts_with(bloodql.changes.plan([own], .DuckDb).problem, "tree links to itself") { wrong.push("a table that links to itself\n") }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

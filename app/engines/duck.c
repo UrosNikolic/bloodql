@@ -150,6 +150,8 @@ static bool leaves(const char *sql, int kind) {
     static const char *const temporary[] = { "temp", "temporary", NULL };
     if (kind == DUCK_SET || kind == DUCK_PREPARE || kind == DUCK_LOAD || kind == DUCK_ATTACH || kind == DUCK_PRAGMA) return true;
     if (kind != DUCK_CREATE) return false;
+    // Our own, for the rows of a table that is written again, is gone when its transaction is.
+    if (!strncmp(sql, "create temp table \"bloodql keeps ", 33)) return false;
     size_t n;
     const char *p = sql, *from = word(&p, &n);
     from = word(&p, &n);

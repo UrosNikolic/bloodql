@@ -91,6 +91,8 @@ pub struct Connection {
     pub account: str = ""
     /// Its rows are documents of Convex, and the host is the address of the deployment.
     pub convex: bool = false
+    /// It is MariaDB, which speaks like MySQL. Whoever does not say so is told by the server.
+    pub maria: bool = false
     /// How a person shows who they are. Only Trino knows more than a password.
     pub sign: SignWith = .Password
     pub host: str = ""
@@ -313,7 +315,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
         return if looks { .Some((from_file(text), "")) } else { .None }
     }
-    let kind: view str = text[0..scheme]
+    // SQLAlchemy puts the name of its driver behind the engine.
+    let kind: view str = text[0..std.text.find(text[0..scheme], "+") catch { _ => scheme }]
     if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
     if kind == "ssh" || kind == "sftp" {
         // Such as ssh://you@server.example.com/var/lib/shop.db, where a path that begins with ~ starts at home there.
@@ -343,7 +346,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         if key_label(key) is .Some(l) { if l == .Staging && one.label == .Production { one.label = .Staging; one.access = .Ask; one.copies = .Open } }
         return .Some((move one, key.clone()))
     }
-    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "trino" { .Trino } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" || kind == "mariadb" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "trino" { .Trino } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
     // The Java driver puts its options behind semicolons, which are never part of a host or a database.
@@ -355,7 +358,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     let slash = std.text.find_from(main, "/", slash_from) catch { _ => main.len() }
     let authority: view str = main[0..slash]
     let at = std.text.rfind(authority, "@") catch { _ => authority.len() }
-    let c = Connection { kind: engine }
+    let c = Connection { kind: engine, maria: kind == "mariadb" }
     let password = ""
     let place = 0u64
     if at < authority.len() {
@@ -365,7 +368,9 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         if colon < who.len() { password = decode(who[colon + 1..who.len()]) }
         place = at + 1
     }
-    let server: view str = authority[place..authority.len()]
+    // The drivers of MySQL and MariaDB take several servers, of which the first one is the one to write to.
+    let ends = if engine == .MySql { std.text.find_from(authority, ",", place) catch { _ => authority.len() } } else { authority.len() }
+    let server: view str = authority[place..ends]
     // An IPv6 address is written in brackets, because it has colons itself.
     let after = std.text.find(server, "]") catch { _ => 0u64 }
     let colon = std.text.find_from(server, ":", after) catch { _ => server.len() }
@@ -402,7 +407,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         } else if engine == .Trino && name == "externalAuthentication" {
             if value == "true" { c.sign = .Browser }
         } else if name == "secure" || name == "ssl" {
-            if engine == .ClickHouse { c.tls = if value == "true" || value == "1" { .Required } else { .Off } }
+            let on = value == "true" || value == "1"
+            if engine == .ClickHouse || engine == .MySql && name == "ssl" && (on || value == "false" || value == "0") { c.tls = if on { .Required } else { .Off } }
         } else if name == "ssh" {
             c.ssh = move value
         } else if name == "ssh_jump" {
@@ -410,8 +416,11 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         } else if name == "database" {
             c.database = move value
         } else if name == "ssl-mode" || name == "sslMode" {
-            let mode = std.text.lower(value)
-            c.tls = if mode == "disabled" { .Off } else if mode == "verify_ca" { .CheckCertificate } else if mode == "verify_identity" { .Full } else if mode == "required" { .Required } else { c.tls }
+            // The programs of MySQL and the driver of MariaDB have different words for the same.
+            c.tls = match std.text.replace(std.text.lower(value), "_", "-") { "disabled" | "disable" | "false" | "0" => .Off, "required" | "trust" => .Required, "verify-ca" => .CheckCertificate, "verify-identity" | "verify-full" | "true" | "1" => .Full, _ => c.tls }
+        } else if engine == .MySql && (name == "serverSslCert" || name == "localSocket" || name == "socketPath") {
+            // Only what is a file. The driver also takes the certificate itself there.
+            if std.text.starts_with(value, "/") { if name == "serverSslCert" { c.ca = move value } else { c.host = move value; c.port = ""; c.tls = .Off } }
         } else if name == "ssl-ca" { c.ca = move value } else if name == "ssl-cert" { c.certificate = move value } else if name == "ssl-key" { c.key = move value } else if name == "sslmode" {
             c.tls = if value == "disable" { .Off } else if value == "verify-ca" { .CheckCertificate } else if value == "verify-full" { .Full } else if value == "require" { .Required } else { c.tls }
         } else if name == "sslrootcert" {
@@ -445,7 +454,7 @@ pub fn Connection.link(c: Connection) -> str {
         for part in std.text.split(c.file, "/") { if part != "" { far.push("/"); if part == "~" { far.push("~") } else { std.enc.push_percent(mut far, part, .Component) } } }
         return far
     }
-    let out = match c.kind { .MySql => "mysql://", .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", .Trino => "trino://", _ => "postgres://" }
+    let out = match c.kind { .MySql => if c.maria { "mariadb://" } else { "mysql://" }, .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", .Trino => "trino://", _ => "postgres://" }
     if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
     if std.text.starts_with(host, "/") || std.text.contains(host, "\\") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
@@ -513,7 +522,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", .Trino => "trino", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => if c.maria { "mariadb" } else { "mysql" }, .ClickHouse => "clickhouse", .SqlServer => "sqlserver", .Trino => "trino", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         if c.tint != .Plain { push_line(mut out, "color", std.text.lower(c.tint.name())) }
         push_line(mut out, "folder", c.folder)
@@ -581,7 +590,8 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: written(item, "name")
-            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, "trino" => .Trino, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" | "mariadb" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, "trino" => .Trino, _ => .Postgres }
+            maria: (item.get_str("engine") ?? "") == "mariadb"
             tint: tint_of(item.get_str("color") ?? "") ?? .Plain
             folder: std.text.trim(item.get_str("folder") ?? "").clone()
             theme: { let id = item.get_str("theme") ?? ""; if bloodql.theme.known(id) { id.clone() } else { "" } }
@@ -830,6 +840,30 @@ test "LINK-04 a MySQL link fills in everything" {
     assert bare.place() == "localhost"
     assert !std.text.contains(bare.target(), "dbname")
     assert read_all(write_all([c.clone()]))?[0] == c
+}
+
+test "MARIA-11 MariaDB has a name of its own in links and in the file of connections" {
+    for (link, place, port, tls) in [
+        ("mariadb://ana:p%40ss@db.example.com/shop", "db.example.com/shop", "3306", Tls.Required),
+        ("mariadb://ana:p%40ss@db.example.com:3307/shop?sslMode=verify-full", "db.example.com:3307/shop", "3307", .Full),
+        ("mariadb+pymysql://ana:p%40ss@db.example.com/shop?charset=utf8mb4", "db.example.com/shop", "3306", .Required),
+        ("jdbc:mariadb://db.example.com:3307/shop?user=ana&password=p%40ss&sslMode=trust", "db.example.com:3307/shop", "3307", .Required),
+        ("jdbc:mariadb://db.example.com/shop?user=ana&password=p%40ss&sslMode=verify-ca&serverSslCert=/ca.pem", "db.example.com/shop", "3306", .CheckCertificate),
+        ("jdbc:mariadb:sequential://one.example.com:3307,two.example.com:3308/shop?user=ana&password=p%40ss&sslMode=disable", "one.example.com:3307/shop", "3307", .Off),
+        ("mariadb://ana:p%40ss@db.example.com/shop?ssl=true", "db.example.com/shop", "3306", .Required),
+        ("mariadb://ana:p%40ss@localhost/shop?socketPath=/run/mysqld/mysqld.sock", "/run/mysqld/mysqld.sock/shop", "3306", .Off),
+    ] {
+        let .Some((c, password)) = from_link(link) else { assert link == ""; return }
+        assert "$link ${c.engine()} ${c.place()} $password ${c.user}" == "$link MariaDB $place p@ss ana"
+        assert "$link ${c.tls == tls}" == "$link true"
+        assert std.text.contains(c.target(), "port='$port'")
+        assert std.text.starts_with(c.link(), "mariadb://")
+        let kept = write_all([c.clone()])
+        assert std.text.contains(kept, "engine = \"mariadb\"")
+        assert read_all(kept)?[0] == c
+    }
+    let .Some((my, _)) = from_link("mysql://ana@db.example.com/shop") else { assert false; return }
+    assert my.engine() == "MySQL" && std.text.starts_with(my.link(), "mysql://")
 }
 
 test "LINK-08 a link leads to a SQLite file on another computer" {

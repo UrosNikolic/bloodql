@@ -105,7 +105,8 @@ fn changed_words(a: bloodql.connection.Connection, b: bloodql.connection.Connect
 }
 
 fn open_form(mut s: State, saved: Option<u64>) {
-    let f = Form { c: bloodql.connection.Connection { tls: .Full }, saved }
+    // It starts out for this computer, where databases make certificates of their own that nobody trusts. Any other host turns the full check on.
+    let f = Form { c: bloodql.connection.Connection { tls: .Off }, saved }
     if saved is .Some(i) {
         f.c = s.connections[i].clone()
     } else if bloodql.connection.from_paste(s.link) is .Some((c, password)) {
@@ -289,9 +290,11 @@ fn choose(mut f: Form, what: Choice, at: u64) {
                 if at == 5 { f.c.tls = .Full; f.c.ssh = ""; f.c.ssh_key = ""; f.c.ssh_jump = ""; f.c.ssh_agent = ""; f.c.server_certificate = ""; return }
             }
             if at == 5 { return }
-            f.c.kind = if at == 0 { .Postgres } else if at == 1 { .MySql } else if at == 2 { .ClickHouse } else if at == 4 { .SqlServer } else if at == 6 { .Trino } else { .Sqlite }
+            let strict = f.c.kind == .SqlServer
+            f.c.kind = if at == 0 { .Postgres } else if at == 1 || at == 7 { .MySql } else if at == 2 { .ClickHouse } else if at == 4 { .SqlServer } else if at == 6 { .Trino } else { .Sqlite }
+            f.c.maria = at == 7
             if f.c.kind != .Trino { f.c.sign = .Password }
-            if f.c.kind == .SqlServer { f.c.tls = .Full } else { f.c.server_certificate = "" }
+            if f.c.kind == .SqlServer { f.c.tls = .Full } else { f.c.server_certificate = ""; if strict && bloodql.connection.is_local(f.c.host) { f.c.tls = .Off } }
             if f.c.kind == .Sqlite {
                 f.c.tls = .Off
                 f.page = .Server
@@ -396,8 +399,8 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
             "select concat('SQL Server ', convert(nvarchar(128), serverproperty('ProductVersion')), ', signed in as ', original_login(), ' on ', db_name(), ', encrypted')"
         } else if g.c.kind == .Trino {
             "select concat('Trino ', version(), ', signed in as ', current_user, coalesce(', ' || current_catalog, ''), coalesce('.' || current_schema, ''))"
-        } else if g.c.is_d1() { "select 'Cloudflare D1, ' || count(*) || iif(count(*) = 1, ' table', ' tables') from sqlite_schema where type = 'table' and name not like 'sqlite^_%' escape '^' and name not like '^_cf^_%' escape '^'" } else if g.c.is_convex() { "select 'Convex, ' || count(*) || iif(count(*) = 1, ' table', ' tables') || (select iif(count(distinct component) = 0, '', iif(count(distinct component) = 1, ' and 1 component', ' and ' || count(distinct component) || ' components')) from _convex_tables where component <> '') from _convex_tables where own and component = ''" } else if g.c.kind == .Sqlite { "select 'SQLite ' || sqlite_version() || ', ' || (select count(*) || iif(count(*) = 1, ' table', ' tables') from sqlite_schema where type = 'table' and name not like 'sqlite\\_%' escape '\\')" } else if g.c.kind == .MySql { "select concat('MySQL ', version(), ', signed in as ', current_user(), coalesce(concat(' on ', database()), ''), ', ', if((select variable_value from performance_schema.session_status where variable_name = 'Ssl_version') <> '', 'encrypted', 'not encrypted'))" } else if g.c.kind == .ClickHouse { "select concat('ClickHouse ', version(), ', signed in as ', currentUser(), ' on ', currentDatabase(), '${if g.c.tls == .Off { ", not encrypted" } else { ", encrypted" }}')" } else { "select 'PostgreSQL ' || current_setting('server_version') || ', signed in as ' || current_user || ' on ' || current_database() || coalesce((select ', encrypted with ' || version from pg_stat_ssl where pid = pg_backend_pid() and ssl), ', not encrypted')" }
-        let _ = bloodql.db.run(g.testing, TEST, .Read, 1, [bloodql.db.Statement.of(sql)])
+        } else if g.c.is_d1() { "select 'Cloudflare D1, ' || count(*) || iif(count(*) = 1, ' table', ' tables') from sqlite_schema where type = 'table' and name not like 'sqlite^_%' escape '^' and name not like '^_cf^_%' escape '^'" } else if g.c.is_convex() { "select 'Convex, ' || count(*) || iif(count(*) = 1, ' table', ' tables') || (select iif(count(distinct component) = 0, '', iif(count(distinct component) = 1, ' and 1 component', ' and ' || count(distinct component) || ' components')) from _convex_tables where component <> '') from _convex_tables where own and component = ''" } else if g.c.kind == .Sqlite { "select 'SQLite ' || sqlite_version() || ', ' || (select count(*) || iif(count(*) = 1, ' table', ' tables') from sqlite_schema where type = 'table' and name not like 'sqlite\\_%' escape '\\')" } else if g.c.kind == .MySql { "select concat({{maria 'MariaDB ', substring_index(version(), '-', 1) {{else}} 'MySQL ', version()}}, ', signed in as ', current_user(), coalesce(concat(' on ', database()), ''), ', ', if((select variable_value from {{maria information_schema {{else}} performance_schema}}.session_status where variable_name = 'Ssl_version') <> '', 'encrypted', 'not encrypted'))" } else if g.c.kind == .ClickHouse { "select concat('ClickHouse ', version(), ', signed in as ', currentUser(), ' on ', currentDatabase(), '${if g.c.tls == .Off { ", not encrypted" } else { ", encrypted" }}')" } else { "select 'PostgreSQL ' || current_setting('server_version') || ', signed in as ' || current_user || ' on ' || current_database() || coalesce((select ', encrypted with ' || version from pg_stat_ssl where pid = pg_backend_pid() and ssl), ', not encrypted')" }
+        let _ = bloodql.db.run(g.testing, TEST, .Read, 1, [bloodql.db.Statement.ours(sql)])
     }
     s.form = .Some(move g)
 }
@@ -583,6 +586,30 @@ fn segment(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, names: [str], 
     }
 }
 
+/// Every kind of database in rows of four, all of the same width.
+priv fn engines(mut v: ui.View<Msg>, t: bloodql.theme.Theme, chosen: u64) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 2.0) })
+    let on = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.raised_line), border_w: 1.0, radius: 4.0 })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0 })
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    // The numbers are what a choice is called, whatever the order in the window.
+    let all: [(str, u64); 8] = [("PostgreSQL", 0u64), ("MySQL", 1), ("MariaDB", 7), ("SQLite", 3), ("SQL Server", 4), ("ClickHouse", 2), ("Trino", 6), ("Convex", 5)]
+    v.col("kind", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: box }) { mut v =>
+        for row in 0..2 {
+            v.row_at("line", row, ui.Box { w: .Fill, h: fixed(28.0), gap: 2.0 }) { mut v =>
+                for i in row * 4..row * 4 + 4 {
+                    let (name, at) = all[i]
+                    v.row_at("choice", at, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: if at == chosen { on } else { off } }) { mut v =>
+                        v.on_click(.Choose { what: .Kind, at })
+                        v.text("name", name, if at == chosen { bright } else { quiet })
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The way through SSH, in two rows.
 priv fn ssh_fields(mut v: ui.View<Msg>, t: bloodql.theme.Theme, c: bloodql.connection.Connection, hint: str) {
     v.row("there", ui.Box { gap: 12.0 }) { mut v =>
@@ -659,7 +686,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     // The page with the way through SSH is the tallest one. In a low window it scrolls, so the buttons and the answer stay in sight.
     let tall = if asked == 384.0 { std.num.max<f32>(std.num.min<f32>(asked, v.vp().h - 182.0 - below), 200.0) } else { asked }
     // Every engine shows its whole name, in a row of its own.
-    let whole = tall + 170.0 + (if f.saved is .None { 40.0f32 } else { 0.0f32 })
+    let whole = tall + 170.0 + (if f.saved is .None { 70.0f32 } else { 0.0f32 })
     let top = std.num.max<f32>(std.num.min<f32>((v.vp().h - whole) / 2.0, v.vp().h - whole - below - 12.0), 0.0)
     // What was typed is not lost to a click beside the window.
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
@@ -670,7 +697,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 v.text("text", if f.saved is .Some(_) { "Edit connection" } else { "New connection" }, title)
             }
             if f.saved is .None {
-                v.row("engines", ui.Box { h: fixed(50.0), pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 16.0 } }) { mut v => segment(mut v, t, "kind", ["PostgreSQL", "MySQL", "ClickHouse", "SQLite", "SQL Server", "Convex", "Trino"], match c.kind { .Trino => 6, .MySql => 1, .ClickHouse => 2, .Sqlite => if c.is_convex() { 5 } else { 3 }, .SqlServer => 4, _ => 0 }, .Kind) }
+                v.col("engines", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 16.0 } }) { mut v => engines(mut v, t, match c.kind { .Trino => 6, .MySql => if c.maria { 7 } else { 1 }, .ClickHouse => 2, .Sqlite => if c.is_convex() { 5 } else { 3 }, .SqlServer => 4, _ => 0 }) }
             }
             v.row("tabs", ui.Box { h: fixed(38.0), gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
                 for i in 0..6 {
@@ -889,6 +916,24 @@ test "FORM-01 a password shows as dots and still types, pastes and deletes" {
     assert unmask("abc", "") == ""
     assert unmask("abc", "whole new") == "whole new"
     assert unmask("abc", "•X••") == "aXbc"
+}
+
+test "FORM-06 a new connection opens a database on this computer, and is strict with any other" {
+    let s = State { folder: "" }
+    open_form(mut s, .None)
+    let .Some(f) = s.form.clone() else { assert false; return }
+    assert f.c.tls == .Off
+    for (at, tls) in [(1u64, bloodql.connection.Tls.Off), (7, .Off), (2, .Off), (4, .Full), (6, .Off), (5, .Full), (0, .Off)] {
+        choose(mut f, .Kind, at)
+        assert "$at ${f.c.tls == tls}" == "$at true"
+    }
+    choose(mut f, .Kind, 7)
+    fill(mut f, .Host, "127.0.0.1")
+    assert f.c.tls == .Off && f.c.engine() == "MariaDB"
+    fill(mut f, .Host, "db.example.com")
+    assert f.c.tls == .Full
+    choose(mut f, .Kind, 1)
+    assert f.c.engine() == "MySQL"
 }
 
 test "FORM-02 choosing Production or a far server turns protection on" {

@@ -248,3 +248,65 @@ test "DUCK-28 what DuckDB refuses is said in words a person can use" {
         assert wrong == ""
     }
 }
+
+priv fn duck_fired(mut s: State, f: Firing) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.firing = .Some(f.clone())
+    fire_go(mut s)
+    for _k in 0..2000 {
+        if !(match s.firing { .Some(now) => now.ticket != 0, .None => false }) { break }
+        collect(mut s)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let said = match s.firing { .Some(now) => now.problem.clone(), .None => "" }
+    fire_close(mut s)
+    all_here(mut s)
+    said
+}
+
+// scenario: DUCK-29
+@tag("lab")
+test "DUCK-29 triggers made in the form run on DuckDB, for every row and once for a statement" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let c = duck_file("fire")
+        for sql in ["create table orders(id integer, total integer)", "create table paid(id integer, total integer)", "create table seen(id integer, what varchar)"] { by_hand(c, sql) }
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        let wrong = ""
+        for (table, act, each, body, works) in [
+            ("orders", 0u64, true, "insert into seen values (new.id, 'it''s new');", true),
+            ("orders", 2, true, "insert into seen values (old.id, 'gone')", true),
+            ("orders", 0, true, "insert into nowhere values (1)", false),
+            ("paid", 1, false, "insert into seen select o.id, 'raised' from old_rows o join new_rows n using (id) where n.total > o.total", true),
+            ("paid", 0, false, "insert into seen select id, 'together' from new_rows", true),
+        ] {
+            for i in 0..s.has.objects.len() {
+                if s.has.objects[i].name != table { continue }
+                let f = fresh_firing(connection_id(s), s.has.objects[i])
+                f.after = true
+                f.each = each
+                f.insert = act == 0
+                f.update = act == 1
+                f.delete = act == 2
+                f.name = "${table}_${act} \"${works}\""
+                f.body = body.clone()
+                let said = duck_fired(mut s, f)
+                if (said == "") != works { wrong.push("$table $act $body: $said\n") }
+                break
+            }
+        }
+        for sql in ["insert into orders values (1, 5)", "insert into orders values (2, 5)", "delete from orders where id = 1", "insert into paid values (7, 5), (8, 5)", "update paid set total = id"] { by_hand(c, sql) }
+        open_named(mut s, "seen")
+        all_here(mut s)
+        let rows = ""
+        for r in 0..s.grid.rows { rows.push("${duck_row(s, r)}; ") }
+        if rows != "1 | it's new; 2 | it's new; 1 | gone; 7 | together; 8 | together; 7 | raised; 8 | raised; " { wrong.push("$rows\n") }
+        // A reviewed delete takes one away.
+        let p = bloodql.changes.plan([bloodql.changes.Change { connection: "", schema: "main", table: "orders", what: .DropTrigger, name: "orders_0 \"true\"" }], .DuckDb)
+        if p.problem != "" || p.work.len() == 0 { wrong.push("plan ${p.problem}\n") } else { for w in p.work { by_hand(c, w.sql) } }
+        by_hand(c, "insert into orders values (3, 5)")
+        leave(mut s)
+        if wrong != "" { std.os.print(wrong)? }
+        assert wrong == ""
+    }
+}

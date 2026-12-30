@@ -80,6 +80,12 @@ fn fire_sql(kind: bloodql.db.Kind, f: Firing) -> Vec<str> {
         .MySql => ["create trigger $place$name $when\n    for each row $body"]
         // It runs once for a statement, and the rows are in the tables `inserted` and `deleted`.
         .SqlServer => ["create trigger $place$name on $table\nafter ${if acts.len() == 0 { "…" } else { std.text.join(acts, ", ") }}\nas\nbegin\n    set nocount on;\n    $body;\nend"]
+        // For whole statements the rows are in tables, and those get their names here.
+        .DuckDb => {
+            let rows = if f.each { "row" } else { "statement" }
+            let named = if f.each || acts.len() == 0 { "" } else if f.insert { "\n    referencing new table as new_rows" } else if f.delete { "\n    referencing old table as old_rows" } else { "\n    referencing old table as old_rows new table as new_rows" }
+            ["create trigger $name $when$named\n    for each $rows $body"]
+        }
         _ => ["create trigger $name $when\nbegin\n    $body;\nend"]
     }
 }
@@ -90,7 +96,7 @@ fn fire_wrong(kind: bloodql.db.Kind, f: Firing, has: bloodql.catalog.Contents, f
     if name == "" { return "The trigger needs a name." }
     if acts_of(f).len() == 0 { return "Choose when it runs." }
     if f.calls == "" && fire_body(f) == "" { return "Say what it does." }
-    if f.calls == "" && !bloodql.changes.whole(fire_body(f)) { return "What it does is not finished. A quote or bracket is still open." }
+    if f.calls == "" && !bloodql.changes.closed(fire_body(f), true) { return "What it does is not finished. A quote or bracket is still open." }
     for one in facts { if one.section == "Triggers" && one.name == name { return "There is a trigger called $name already." } }
     if kind == .Postgres && f.calls == "" { for o in has.objects { if o.schema == f.of.schema && o.kind == "function" && o.name == name && o.detail == "()" { return "There is a function called $name already. Choose it below, or take another name." } } }
     ""
@@ -147,6 +153,7 @@ fn fire_do(mut s: State, move what: FireDo, mut c: ui.Cmds<Msg>) needs { bloodql
             new.server = s.has.server
             // SQL Server has no trigger that runs before a change.
             if kind_of(s) == .SqlServer { new.after = true; new.name = fire_name(new) }
+            if kind_of(s) == .DuckDb { new.after = true; new.each = false; new.name = fire_name(new) }
             s.firing = .Some(move new)
             c.after(now, .Fire(.FocusBody))
             return
@@ -178,6 +185,8 @@ fn fire_do(mut s: State, move what: FireDo, mut c: ui.Cmds<Msg>) needs { bloodql
             // Only PostgreSQL and SQL Server take several for one trigger.
             if kind_of(s) != .Postgres && kind_of(s) != .SqlServer { f.insert = false; f.update = false; f.delete = false }
             if i == 0 { f.insert = !f.insert } else if i == 1 { f.update = !f.update } else { f.delete = !f.delete }
+            // DuckDB tells about an update only once for all of its rows.
+            if kind_of(s) == .DuckDb { f.each = !f.update }
         }
         .Calls(i) => {
             f.calls = match i { .Some(k) => if k < s.has.objects.len() { "${owned_by(kind_of(s), s.has.objects[k].schema)}${bloodql.catalog.name_in(kind_of(s), s.has.objects[k].name)}()" } else { "" }, .None => "" }
@@ -234,7 +243,7 @@ fn fire_sheet(s: State, f: Firing, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                 v.on_key(.Enter, ui.Mods { cmd: true }, .Fire(.Go))
             }
             v.row("when", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
-                if kind == .SqlServer { v.text("after", "After", mid) } else { pair(mut v, t, "time", "Before", "After", f.after, .Fire(.After(false)), .Fire(.After(true))) }
+                if kind == .SqlServer || kind == .DuckDb { v.text("after", "After", mid) } else { pair(mut v, t, "time", "Before", "After", f.after, .Fire(.After(false)), .Fire(.After(true))) }
                 for i in 0..3 {
                     let on = if i == 0 { f.insert } else if i == 1 { f.update } else { f.delete }
                     v.row_at("act", i, ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 5.0, style: tick }) { mut v =>
@@ -244,12 +253,12 @@ fn fire_sheet(s: State, f: Firing, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                     }
                 }
                 v.spacer("push", .Fill, fixed(1.0))
-                if kind == .Postgres { pair(mut v, t, "each", "Every row", "Once", !f.each, .Fire(.Each(true)), .Fire(.Each(false))) }
+                if kind == .Postgres || kind == .DuckDb && !f.update { pair(mut v, t, "each", "Every row", "Once", !f.each, .Fire(.Each(true)), .Fire(.Each(false))) }
             }
             if kind == .Postgres { v.row("runs", ui.Box { h: fixed(32.0), align: .Center }) { mut v => chooser(mut v, t, "calls", "Runs", if f.calls == "" { "what is typed below" } else { bloodql.grid.start(f.calls, 50) }, .FireCalls) } }
             if f.calls == "" {
                 v.row("body", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
-                    let hint = if kind == .SqlServer { "insert into history (id) select id from inserted" } else if f.after { "insert into history (id) values (new.id)" } else { match kind { .Postgres => "new.updated_at = now()", .MySql => "set new.updated_at = now()", _ => "select raise(abort, 'not today')" } }
+                    let hint = if kind == .SqlServer { "insert into history (id) select id from inserted" } else if kind == .DuckDb && !f.each { "insert into history (id) select id from ${if f.delete { "old_rows" } else { "new_rows" }}" } else if f.after && f.delete && kind == .DuckDb { "insert into history (id) values (old.id)" } else if f.after { "insert into history (id) values (new.id)" } else { match kind { .Postgres => "new.updated_at = now()", .MySql => "set new.updated_at = now()", _ => "select raise(abort, 'not today')" } }
                     v.field("text", hint, f.body, ui.FieldSpec { h: fixed(32.0), style: typed_body }) { move text => .Fire(.Body(move text)) }
                     v.named("What it does")
                     v.on_key(.Enter, ui.Mods {}, .Fire(.Go))
@@ -301,6 +310,11 @@ test "ALTER-10 a trigger is written as each database wants it" {
     f.insert = false
     assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == ""
     f.body = "new.name = 'open"
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) != ""
+    // Several values and several statements are fine, an open bracket is not.
+    f.body = "insert into seen select id, 'x;' from new_rows; delete from seen"
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == ""
+    f.body = "insert into seen values (1, 2"
     assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) != ""
     f.body = " ; "
     assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == "Say what it does."

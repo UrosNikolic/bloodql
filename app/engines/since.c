@@ -1,9 +1,10 @@
 // What the app asks PostgreSQL about itself is not the same in every version. A question that needs something newer
 // says so where it needs it, as `{{12 a.attgenerated {{else}} ''}}`, and gets the words for the server it goes to.
 // Only questions of the app are looked at, never what a person or an agent wrote. What stands between quotes is left
-// alone, so a table can be called anything.
+// alone, so a table can be called anything. MariaDB counts as newer than every MySQL, and `{{maria 11.5 ...}}` is for it alone.
 #include "pack.h"
 #include "since.h"
+#include "maria.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -13,13 +14,18 @@
 // The number behind the opening, as the server writes it: 9.5 is 90500 and 12 is 120000. Moves past it, or gives 0.
 static int number(const char **at) {
     const char *p = *at + 2;
+    bool maria = !strncmp(p, "maria ", 6);
+    if (maria) {
+        p += 6;
+        if (!isdigit((unsigned char)*p) || !strchr(" .", p[strspn(p, "0123456789")])) { *at = p; return MARIA; }
+    }
     if (!isdigit((unsigned char)*p)) return 0;
     char *end;
     long major = strtol(p, &end, 10), minor = 0;
     if (*end == '.') minor = strtol(end + 1, &end, 10);
     if (*end != ' ' && *end != '\n') return 0;
     *at = end + 1;
-    return (int)(major * 10000 + minor * 100);
+    return (maria ? MARIA : 0) + (int)(major * 10000 + minor * 100);
 }
 
 static const char *past_quotes(const char *p) {
@@ -32,7 +38,7 @@ static const char *past_quotes(const char *p) {
 static const char *fill(Buf *out, const char *p, int version, bool inside, bool kept) {
     while (*p) {
         const char *from = p;
-        if (*p == '\'' || *p == '"') p = past_quotes(p);
+        if (*p == '\'' || *p == '"' || *p == '`') p = past_quotes(p);
         else if (p[0] == '-' && p[1] == '-') p += strcspn(p, "\n");
         else if (inside && p[0] == '}' && p[1] == '}') return p + 2;
         else if (inside && !strncmp(p, "{{else}}", 8)) { kept = !kept; p += 8; continue; }

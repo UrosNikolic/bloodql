@@ -3,10 +3,12 @@
 #include "backup.h"
 #include "begin.h"
 #include "load.h"
+#include "maria.h"
 #include "pack.h"
 #include "wire.h"
 #include "papers.h"
 #include "reading.h"
+#include "since.h"
 
 #include <ctype.h>
 #include <openssl/evp.h>
@@ -21,6 +23,8 @@ enum {
     LONG_PASSWORD = 1, FOUND_ROWS = 2, LONG_FLAG = 4, WITH_DATABASE = 8, PROTOCOL_41 = 0x200, TLS = 0x800, TRANSACTIONS = 0x2000,
     SECURE_CONNECTION = 0x8000, MULTI_RESULTS = 0x20000, PLUGIN_AUTH = 0x80000, LONG_AUTH = 0x200000, NO_EOF = 0x1000000,
 };
+// What a client of MariaDB can say on top. The first bit of the usual ones stands for a client of MySQL and is left out then.
+enum { TYPE_NAMES = 8 };
 enum { IN_TRANSACTION = 1, MORE_RESULTS = 8, NO_BACKSLASHES = 0x200 };
 enum { PIECE = 0xffffff, MOST_PACKET = 1 << 30 };
 
@@ -30,8 +34,10 @@ typedef struct {
     uint32_t thread;
     uint16_t status, warnings;
     bool dead;
-    // What the server calls its version, such as `9.4.0` or `5.5.5-10.11.6-MariaDB`.
+    // What the server calls its version, such as `9.4.0` or `5.5.5-10.11.6-MariaDB`, and the same as a number.
     char version[64];
+    int number;
+    bool maria, names_types, talked;
     char *packet;
     size_t len, cap;
 } Conn;
@@ -251,6 +257,23 @@ static bool send_locked(Conn *c, Session *s, const char *password, const uint8_t
     return transmit(c, out, size) || refuse(r, "The server hung up while signing in.");
 }
 
+// PAM waits for the password without a word, and may ask one question after another behind it. Nobody is here to answer those.
+static bool talk(Conn *c, const char *password, Result *r) {
+    if (!transmit(c, password, strlen(password) + 1) || !receive(c)) return refuse(r, "The server hung up while signing in.");
+    if (kind(c) == 0) { c->talked = true; return true; }
+    if (kind(c) == 0xff) {
+        complain(c, r, NULL);
+        r->status = BQL_LOST;
+        return false;
+    }
+    char text[300];
+    Cursor asked = packet(c);
+    if (kind(c) == 1) number(&asked, 1);
+    number(&asked, 1);
+    snprintf(text, sizeof text, "After the password the server asks for more, which BloodQL cannot answer. It says %.*s", (int)(asked.end - asked.p > 150 ? 150 : asked.end - asked.p), (const char *)asked.p);
+    return refuse(r, text);
+}
+
 static bool sign_in(Conn *c, Session *s, Result *r) {
     if (!receive(c)) return refuse(r, "The server did not answer the way MySQL does.");
     Cursor p = packet(c);
@@ -270,7 +293,12 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
     number(&p, 3);
     can |= (uint32_t)number(&p, 2) << 16;
     number(&p, 1);
-    bytes(&p, 10);
+    bytes(&p, 6);
+    uint32_t more = (uint32_t)number(&p, 4);
+    // MySQL says with the first bit that it is one, and MariaDB with leaving it out. An old MariaDB sets it and says its name.
+    c->maria = !(can & LONG_PASSWORD) || strstr(c->version, "MariaDB");
+    c->names_types = !(can & LONG_PASSWORD) && more & TYPE_NAMES;
+    c->number = mysql_number(c->version, c->maria);
     memcpy(salt + 8, bytes(&p, 13), p.bad ? 0 : 12);
     char plugin[64];
     snprintf(plugin, sizeof plugin, "%s", (can & PLUGIN_AUTH) && !p.bad ? zero_ended(&p) : "mysql_native_password");
@@ -288,6 +316,10 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
     for (int i = 0; i < 4; i++) out[i] = (uint8_t)(flags >> (8 * i));
     out[7] = 0x40;
     out[8] = 45;
+    if (c->names_types) {
+        out[0] &= (uint8_t)~LONG_PASSWORD;
+        out[28] = TYPE_NAMES;
+    }
     size_t n = 32;
     if (tls) {
         if (!(can & TLS)) {
@@ -309,6 +341,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
     if (!transmit(c, out, n)) { refuse(r, "The server hung up while signing in."); goto done; }
 
     for (int step = 0; step < 8 && !ok; step++) {
+        if (c->talked) { ok = true; break; }
         if (!receive(c)) { refuse(r, "The server hung up while signing in."); break; }
         uint8_t what = kind(c);
         if (what == 0) {
@@ -324,13 +357,28 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
             snprintf(plugin, sizeof plugin, "%s", q.p < q.end ? zero_ended(&q) : "mysql_old_password");
             size_t given = (size_t)(q.end - q.p);
             if (given >= 20) memcpy(salt, q.p, 20);
-            uint8_t reply[32];
+            uint8_t reply[96];
             if (strcmp(plugin, "mysql_native_password") == 0 || strcmp(plugin, "caching_sha2_password") == 0) {
                 transmit(c, reply, answer(plugin, password, salt, reply));
             } else if ((strcmp(plugin, "sha256_password") == 0 || strcmp(plugin, "mysql_clear_password") == 0) && c->wire.ssl) {
                 transmit(c, password, strlen(password) + 1);
             } else if (strcmp(plugin, "sha256_password") == 0) {
                 if (!send_locked(c, s, password, salt, 1, r)) break;
+            } else if (strcmp(plugin, "client_ed25519") == 0 && given >= 32) {
+                if (!maria_ed25519(password, q.p, reply)) { refuse(r, "The proof of the password could not be worked out."); break; }
+                transmit(c, reply, *password ? 64 : 0);
+            } else if (strcmp(plugin, "parsec") == 0 && given >= 32) {
+                uint8_t challenge[32];
+                memcpy(challenge, q.p, 32);
+                // It tells how the password is kept only when it is asked, with nothing.
+                if (!transmit(c, "", 0) || !receive(c)) { refuse(r, "The server hung up while signing in."); break; }
+                q = packet(c);
+                if (kind(c) == 1) number(&q, 1);
+                if (!maria_parsec(password, challenge, q.p, (size_t)(q.end - q.p), reply)) { refuse(r, "The server asked for the password in a way BloodQL does not know."); break; }
+                transmit(c, reply, 96);
+            } else if (strcmp(plugin, "dialog") == 0) {
+                if (!(c->wire.ssl || nobody_between(s))) { refuse(r, "This user signs in with a plain password, so encryption has to be on."); break; }
+                if (!talk(c, password, r)) break;
             } else {
                 char text[200];
                 snprintf(text, sizeof text, strcmp(plugin, "mysql_clear_password") == 0 ? "This user signs in with a plain password, so encryption has to be on."
@@ -441,8 +489,7 @@ static void option(Buf *b, const char *name, const char *value) {
 
 void mysql_reach(Session *s, Reach *to) {
     Conn *c = s->conn;
-    // MariaDB puts an old version of MySQL before its own.
-    const char *v = strncmp(c->version, "5.5.5-", 6) ? c->version : c->version + 6;
+    const char *v = mysql_said(c->version);
     sscanf(v, "%d.%d", &to->major, &to->minor);
     snprintf(to->named, sizeof to->named, "%s", v);
     char *host = wire_setting(s->target, "host", "localhost"), *port = wire_setting(s->target, "port", "3306"), *user = wire_setting(s->target, "user", "");
@@ -457,7 +504,7 @@ void mysql_reach(Session *s, Reach *to) {
     if (s->password && *s->password) option(b, "password", s->password);
     // Behind a tunnel the server has another name than its certificate.
     const char *how = !strcmp(mode, "disable") ? "DISABLED" : !strcmp(mode, "verify-ca") || (!strcmp(mode, "verify-full") && c->wire.tunnel) ? "VERIFY_CA" : !strcmp(mode, "verify-full") ? "VERIFY_IDENTITY" : "REQUIRED";
-    if (strstr(c->version, "MariaDB")) {
+    if (c->maria) {
         // Its programs know other words. `loose` lets each kind pass over what it does not know.
         buf_say(b, !strcmp(how, "DISABLED") ? "loose-skip-ssl\n" : !strcmp(how, "REQUIRED") ? "loose-ssl\nloose-skip-ssl-verify-server-cert\n" : "loose-ssl\nloose-ssl-verify-server-cert\n");
     } else {
@@ -513,6 +560,22 @@ static const char *past_quote(const char *p) { return past_quote_as(p, true, tru
 
 static bool word(const char *p, size_t n, const char *is) { return strlen(is) == n && strncasecmp(p, is, n) == 0; }
 
+// Whether a query to measure stands behind ANALYZE.
+static bool measures(const char *p) {
+    p = skip(p);
+    if (!strncasecmp(p, "format", 6)) {
+        p = skip(p + 6);
+        if (*p != '=') return false;
+        p = skip(p + 1);
+        if (strncasecmp(p, "json", 4)) return false;
+        p = skip(p + 4);
+    }
+    while (*p == '(') p = skip(p + 1);
+    size_t n = 0;
+    while (isalnum((unsigned char)p[n]) || p[n] == '_' || p[n] == '$') n++;
+    return word(p, n, "select") || word(p, n, "with") || word(p, n, "values");
+}
+
 // A read only transaction stops every change to tables. It does not stop a procedure that ends it,
 // a server setting, or a file written on the server, so those never reach the server at all.
 // What runs after connecting may also set something for its own session.
@@ -520,7 +583,7 @@ static const char *not_reading(const char *sql, bool starting, bool slashes, boo
     static const char *const fine[] = { "select", "with", "show", "explain", "describe", "desc", "table", "values", "use", "help", "checksum" };
     static const char *const no = "Only reading is allowed here, and this statement does more than read.";
     // Sizes as they are now and not as they were a day ago. It is for this session alone.
-    if (!strcmp(sql, "set session information_schema_stats_expiry = 0")) return NULL;
+    if (!strcmp(skip(sql), "set session information_schema_stats_expiry = 0")) return NULL;
     if (two_ways(sql)) return no;
     bool first = true, into = false, sets = false, initial = false;
     for (const char *p = skip(sql); *p; p = skip(p)) {
@@ -531,7 +594,8 @@ static const char *not_reading(const char *sql, bool starting, bool slashes, boo
         while (isalnum((unsigned char)*p) || *p == '_' || *p == '$') p++;
         size_t n = (size_t)(p - from);
         if (first) {
-            bool ok = false;
+            // Of MariaDB. With a query behind it that runs and tells how it went, and with a table it writes.
+            bool ok = word(from, n, "analyze") && measures(p);
             for (size_t i = 0; i < sizeof fine / sizeof *fine; i++) ok |= word(from, n, fine[i]);
             sets = starting && word(from, n, "set");
             if (!ok && !sets) return no;
@@ -695,13 +759,19 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
             snprintf(r->places[i], n, "%s\n%s\n%s", part[1], part[3], part[5]);
         }
         for (int k = 0; k < 6; k++) if (k != 4) free(part[k]);
+        const char *own = NULL;
+        if (c->names_types) {
+            uint64_t n = counted(&p, NULL);
+            const char *extra = bytes(&p, n);
+            if (!p.bad) own = maria_type((const uint8_t *)extra, n);
+        }
         counted(&p, NULL);
         uint16_t charset = (uint16_t)number(&p, 2);
         widths[i] = (uint32_t)number(&p, 4);
         uint8_t type = (uint8_t)number(&p, 1);
         uint16_t flags = (uint16_t)number(&p, 2);
         r->type_ids[i] = type;
-        r->types[i] = copy_text(type_name(type, flags, charset, widths[i]));
+        r->types[i] = copy_text(own ? own : type_name(type, flags, charset, widths[i]));
         if (r->flow && (type == 0 || type == 246)) {
             // A file wants to know how large the numbers can be. The width counts the sign and the point.
             int scale = (int)number(&p, 1);
@@ -871,6 +941,18 @@ static bool one_at(Session *s, Request *q, const Statement *st, Result *r, uint3
 
 static bool one(Session *s, Request *q, const Statement *st, Result *r) { return one_at(s, q, st, r, 0); }
 
+// A question of the app is asked in the words this server knows. What a person wrote is never looked at.
+static bool in_its_words(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
+    Conn *c = s->conn;
+    char *own = q->flags & BQL_OURS || (q->flags & BQL_LOOKS && !strncmp(st->sql, "{{", 2)) ? words_for(st->sql, c->number) : NULL;
+    if (!own) return one_at(s, q, st, r, index);
+    Statement said = *st;
+    said.sql = own;
+    bool ok = one_at(s, q, &said, r, index);
+    free(own);
+    return ok;
+}
+
 // Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
 static bool by_hand(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
     Conn *c = s->conn;
@@ -900,7 +982,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
         if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
-        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r, i) : one_at(s, q, st, r, i);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r, i) : in_its_words(s, q, st, r, i);
         s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];

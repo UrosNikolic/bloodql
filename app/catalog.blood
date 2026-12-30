@@ -43,12 +43,15 @@ pub enum Side { Own, D1, Convex }
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = []
     /// What keeps the tables behind Trino, such as `iceberg` or `hive`, when the server says so.
     pub store: str = ""
-    /// The version of PostgreSQL as it says it itself, 90426 or 180002, or 0 before it is known.
+    /// The version of PostgreSQL as it says it itself, 90426 or 180002, or that of MariaDB. 0 before it is known, and for MySQL.
     pub server: u64 = 0
 }
 
 /// Whether SQL for this server has to do without what came with `since`. A server that said nothing yet is a new one.
 pub fn older(server: u64, since: u64) -> bool { server > 0 && server < since }
+
+/// Whether the server is MariaDB, which counts as newer than every MySQL. 10.11 is 10101100 here.
+pub fn maria(server: u64) -> bool { server >= 10_000_000 }
 
 /// A column that counts by itself, as PostgreSQL before 10 writes it. Its type says so there.
 pub fn serial(type_: str) -> str { match std.text.lower(type_) { "smallint" | "int2" => "smallserial", "bigint" | "int8" => "bigserial", _ => "serial" } }
@@ -215,7 +218,9 @@ priv fn script_sql(kind: bloodql.db.Kind, o: Object, server: u64) -> Option<bloo
 pub fn use_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> { let .Some(one) = use_sql(kind, o) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
 
 priv fn use_sql(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
-    if kind == .MySql && o.kind == "table" { return .Some(bloodql.db.Statement { sql: MYSQL_USE.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }) }
+    // The other half of a package.
+    if kind == .MySql && o.kind == "package" { return .Some(bloodql.db.Statement { sql: "show create package body ${o.path(.MySql)}" }) }
+    if kind == .MySql && (o.kind == "table" || o.kind == "table with history") { return .Some(bloodql.db.Statement { sql: MYSQL_USE.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }) }
     if kind == .SqlServer && o.kind == "table" { return .Some(sqlserver_use(o)) }
     .None
 }
@@ -233,6 +238,18 @@ priv fn add_suggestions(mut list: Vec<Fact>, more: [Fact]) {
     }
     for i in at..list.len() { out.push(list[i].clone()) }
     list = move out
+}
+
+/// A grant of MariaDB without what stands for the password in it, which is as good as the password to somebody who has time.
+priv fn no_secret(grant: str) -> str {
+    for word in [" IDENTIFIED BY PASSWORD '", " USING '"] {
+        let .Some(at) = (try std.text.find(grant, word)).ok() else { continue }
+        // It is made of letters, numbers and signs, and never has a quote.
+        let end = at + word.len()
+        while end < grant.len() && grant.byte(end) != '\'' { end += 1 }
+        return "${grant[0..at]}${if end < grant.len() { grant[end + 1..grant.len()] } else { "" }}"
+    }
+    grant.clone()
 }
 
 /// Puts the answer to that question in its place, before what is there already.
@@ -253,14 +270,22 @@ pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql
         return
     }
     // What a user may do comes as one row for each grant.
-    if done.columns.len() == 1 { for r in 0..done.rows { text.push("${if r > 0 { ";\n" } else { "" }}${bloodql.db.cell(done.handle, r, 0) ?? ""}") } }
+    if done.columns.len() == 1 { for r in 0..done.rows { text.push("${if r > 0 { ";\n" } else { "" }}${no_secret(bloodql.db.cell(done.handle, r, 0) ?? "")}") } }
     for i in 0..done.columns.len() {
         let name: view str = done.columns[i].name
         if text == "" && (std.text.starts_with(name, "Create ") || name == "SQL Original Statement") { text = bloodql.db.cell(done.handle, 0, i) ?? "" }
     }
     if text == "" { return }
+    let (mode, half) = (false, false)
+    for i in 0..done.columns.len() {
+        if done.columns[i].name == "sql_mode" { mode = std.text.contains(bloodql.db.cell(done.handle, 0, i) ?? "", "ORACLE") }
+        if done.columns[i].name == "Create Package Body" { half = true }
+    }
+    // MariaDB reads what was written for Oracle only in this mode.
+    if mode && !half { text = "set sql_mode = 'ORACLE';\n\n$text" }
     for i in 0..list.len() {
         if list[i].section != "Definition" { continue }
+        if half { list[i].value.push("\n\n$text;"); return }
         list[i].value = if list[i].value == "" { "$text;" } else { "$text;\n\n${list[i].value}" }
     }
 }

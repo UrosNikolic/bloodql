@@ -1,5 +1,7 @@
 -- The lab's made-up shop, with the same rows as shop.sql. @orders is set before this runs.
-set session cte_max_recursion_depth = 100000000, time_zone = '+00:00';
+/*!80000 set session cte_max_recursion_depth = 100000000 */;
+/*M! set session max_recursive_iterations = 100000000 */;
+set session time_zone = '+00:00';
 
 create table customers (
     id bigint primary key,

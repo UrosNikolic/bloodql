@@ -1,0 +1,158 @@
+/// Runs against the lab's five MariaDB servers. `bin/lab up ma106 ma1011 ma114 ma118 ma131` starts them.
+namespace bloodql.catalog
+
+const MARIAS: [str; 5] = ["56306", "56311", "56314", "56318", "56331"]
+
+priv fn as_who(port: str, user: str, password: str, tls: str) -> str needs { bloodql.db.Engines } {
+    let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='$user' sslmode='$tls'", password, "", "", "")
+    defer bloodql.db.Engines.close(s)
+    asked(s, "select count(*) from orders")
+}
+
+@tag("lab")
+test "MARIA-01 signs in every way MariaDB has, with and without encryption" {
+    provide { bloodql.db.Engines } {
+        for port in MARIAS {
+            for tls in ["disable", "require"] {
+                for (user, password, since) in [("root", "lab-only", 0u64), ("reader", "lab-reader", 0), ("edward", "lab-édward", 0), ("paula", "lab-pam", 0), ("parsival", "lab-pärsec", 118), ("shandy", "lab-sha", 114)] {
+                    let number = match port { "56306" => 106u64, "56311" => 111, "56314" => 114, "56318" => 118, _ => 131 }
+                    if number < since { continue }
+                    assert "$port $user $tls ${as_who(port, user, password, tls)}" == "$port $user $tls 10000"
+                    let no = as_who(port, user, "nope", tls)
+assert std.text.starts_with(no, "Access denied for user '$user'@")
+                }
+            }
+        }
+    }
+}
+
+priv fn told(s: u64, want: bloodql.db.Statement) -> str needs { bloodql.db.Engines } {
+    let own = want.clone()
+    own.ours = true
+    let r = did(s, .Read, [own])
+    defer bloodql.db.Engines.free(r.handle)
+    if r.status != .Ok { return "FAILED ${r.failure.message}" }
+    let out = ""
+    for i in 0..r.rows {
+        for k in 0..r.columns.len() { out.push("${if k == 0 { "" } else { "|" }}${bloodql.db.cell(r.handle, i, k) ?? "-"}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// The version of a server the way the app keeps it.
+priv fn number_of(port: str) -> u64 { bloodql.lab_server(port) }
+
+priv fn within(s: u64, name: str, kind: str) -> str needs { bloodql.db.Engines } {
+    let o = Object { schema: "objects", section: "", form: if kind == "view" { .View } else if std.text.contains(kind, "table") { .Table } else { .Other }, kind: kind.clone(), name: name.clone(), detail: "", id: if kind == "user" { "%" } else { "" }, rows: .None }
+    let r = did(s, .Read, [inside_statement(.MySql, o, .Own)])
+    if r.status != .Ok { let why = r.failure.message.clone(); bloodql.db.Engines.free(r.handle); return "FAILED $why" }
+    let list = facts(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    for more in [script_statement(.MySql, o, 0), use_statement(.MySql, o)] {
+        let .Some(one) = more else { continue }
+        let r = did(s, .Read, [one.clone()])
+        if r.status != .Ok { let why = r.failure.message.clone(); bloodql.db.Engines.free(r.handle); return "FAILED $why" }
+        add_script(mut list, r)
+        bloodql.db.Engines.free(r.handle)
+    }
+    let out = ""
+    for f in list { out.push("${f.section}|${f.name}|${f.kind}|${f.detail}|${f.value}|${f.note}\n") }
+    out
+}
+
+@tag("lab")
+test "MARIA-02 lists everything a server holds, and what an ordinary user may see" {
+    provide { bloodql.db.Engines } {
+        for port in MARIAS {
+            let s = on_mysql(port, "objects")
+            defer bloodql.db.Engines.close(s)
+            let all = told(s, bloodql.db.Statement { sql: MYSQL_OBJECTS.clone() })
+            for line in ["objects|Tables|t|table|people||", "objects|Tables|t|partitioned table|events||", "objects|Tables|t|table with history|prices||", "objects|Views|v|view|adults||", "objects|Sequences||sequence|tickets||", "objects|Functions||function|longest||", "objects|Procedures||procedure|rename_person||", "objects|Packages||package|tools||", "objects|Triggers||trigger|people_upper|people|", "objects|Events||event|tidy|off|", "shop|Tables|t|table|orders||", "|Users||user|keeper||-|%", "|Users||user|odd'na@me|%.example.com|-|%.example.com", "|Roles||role|watcher||", "|||server|${number_of(port)}||"] {
+                assert std.text.contains(all, line) || "$port $line" == ""
+            }
+            assert !std.text.contains(all, "|t|table|tickets|") && !std.text.contains(all, "mariadb.sys")
+            // A user who may read one database sees all of it, and only itself among the users.
+            let r = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='reader' sslmode='disable'", "lab-reader", "", "", "")
+            defer bloodql.db.Engines.close(r)
+            let few = told(r, bloodql.db.Statement { sql: MYSQL_OBJECTS.clone() })
+            for name in ["coupons", "customers", "every_type", "orders"] { assert std.text.contains(few, "shop|Tables|t|table|$name||") || "$port $name" == "" }
+            assert std.text.contains(few, "|Users||user|reader||-|%") && !std.text.contains(few, "keeper") && !std.text.contains(few, "objects|")
+        }
+    }
+}
+
+@tag("lab")
+test "MARIA-03 tells what is inside of everything, with a script that makes it again" {
+    provide { bloodql.db.Engines } {
+        for port in MARIAS {
+            let s = on_mysql(port, "objects")
+            defer bloodql.db.Engines.close(s)
+            for (name, kind, lines) in [
+                ("people", "table", "Columns|name|varchar(100)|required|'nobody'| ~~ Columns|born|date||curdate()| ~~ Columns|big_name|varchar(100)|computed and stored|ucase(`name`)| ~~ Columns|secret|int(11)|hidden|7| ~~ Columns|about|text||| ~~ Keys and rules|has_at|check||`email` like '%@%'| ~~ Indexes|unused|btree|ignored|(born)| ~~ Indexes|by_name|btree||(name(10), born)| ~~ Triggers|people_upper| ~~ Access|'watcher'||whole database|select| ~~ Storage|Table size|||16.00 KiB| ~~ CREATE TABLE `people` (")
+                ("plain", "table", "Storage|Index size|||1.00 KiB|")
+                ("stays", "table", "Keys and rules||primary key||(room, went, came)| ~~ WITHOUT OVERLAPS")
+                ("numbered", "table", "Columns|id|int(11)|required|nextval(`objects`.`tickets`)| ~~ Columns|note|varchar(20)||'it''s'|")
+                ("prices", "table with history", "Keys and rules||primary key||(id)| ~~ Storage|History|||Every change to a row is kept| ~~ WITH SYSTEM VERSIONING")
+                ("events", "partitioned table", "Partitions|old|range|about 0 rows, 16.00 KiB|year(`day`) less than 2026|")
+                ("adults", "view", "Columns|name|varchar(100)|required|'nobody'| ~~ Storage|Can be changed through|||yes| ~~ VIEW `adults` AS select")
+                ("tickets", "sequence", "About|Step|||5| ~~ About|Range||starts over at the end|1 to 100000| ~~ About|Note|||Numbers for the queue| ~~ CREATE SEQUENCE `tickets` start with 100")
+                ("tools", "package", "About|Note|||Two helpers| ~~ set sql_mode = 'ORACLE';\n\nCREATE DEFINER ~~ \n\nCREATE DEFINER=\"root\"@\"localhost\" PACKAGE BODY \"tools\"")
+                ("longest", "function", "About|Returns|||varchar(100)| ~~ AGGREGATE FUNCTION `longest`")
+                ("watcher", "role", "GRANT SELECT ON `objects`.* TO `watcher`")
+                ("keeper", "user", "GRANT `watcher` TO `keeper`@`%` ~~ SET DEFAULT ROLE")
+            ] {
+                let all = within(s, name, kind)
+                for line in std.text.split(lines, " ~~ ") { assert std.text.contains(all, line) || "$port $name wants $line in $all" == "" }
+                // What stands for a password is as good as the password.
+                assert !std.text.contains(all, "PASSWORD '") && !std.text.contains(all, "*2279")
+            }
+        }
+    }
+}
+
+priv fn plan_text(s: u64, port: str, sql: str, measure: bool) -> str needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of("${bloodql.explain.before(sql, .MySql, measure, number_of(port))}$sql")])
+    defer bloodql.db.Engines.free(r.handle)
+    if r.status != .Ok { return "FAILED ${r.failure.message}" }
+    let .Some(p) = bloodql.plan_of(r, .MySql) else { return "NO PLAN" }
+    if p.measured != measure { return "MEASURED ${p.measured}" }
+    let out = ""
+    for one in p.steps {
+        for _i in 0..one.depth { out.push("  ") }
+        out.push("${one.name}|${one.about}|${if one.rows is .Some(n) { "${(n + 0.5).to_u64()}" } else { "-" }}\n")
+        // No step takes longer than everything did.
+        if measure { assert (one.ms ?? 0.0) <= (p.total ?? 0.0) * 1.05 + 0.02 }
+    }
+    for tip in bloodql.explain.findings(.MySql, p, sql, false, number_of(port)) { out.push("* ${tip.title}|${tip.help}|${tip.sql}\n") }
+    out
+}
+
+@tag("lab")
+test "MARIA-04 plans become steps with their rows and times, and advice that MariaDB can follow" {
+    provide { bloodql.db.Engines } {
+        for port in MARIAS {
+            let s = on_mysql(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            for (sql, lines) in [
+                ("select * from orders where customer_id = 5", "Index lookup|orders using customer_id (customer_id = const)|20\n")
+                ("select c.name, count(*), sum(o.total) from orders o join customers c on c.id = o.customer_id where o.total > 20 group by c.name order by 3 desc limit 10", "Limit|10 rows|10\n  Sort|sum(o.total) desc|10\n    Temporary table||-\n      Nested loop join||-\n        Table scan|c|500\n        Filter|o.total > 20|9386\n          Index lookup|o using customer_id (customer_id = shop.c.id)|10000\n")
+                ("select * from customers where name like '%a%' union select * from customers where id < 10", "Union||9\n  Filter|customers.`name` like '%a%'|0\n    Table scan|customers|500\n ~~ Index range scan|customers using PRIMARY (id)|9\n")
+                ("select *, row_number() over (partition by customer_id order by total) from orders limit 5", "Window||-\n  Sort|orders.customer_id, orders.total|10000\n")
+                ("select status, count(*) n from orders group by status having n > 5", "Filter of the groups|n > 5|-\n  Sort|orders.`status`|5\n")
+                ("select c.name, (select max(total) from orders o where o.customer_id = c.id) from customers c where c.id < 100", "Subquery|#2, dependent|-\n  Index lookup|o using customer_id")
+                ("select * from orders where total = 5 order by created_at limit 3", "* Reads all 10,000 rows of orders to keep 1|An index on total leads straight to them.|create index orders_total on orders (total)\n")
+                ("select id, total from orders order by total desc limit 10", "* Sorts 10,000 rows to give the first 10|")
+                // It has no index over an expression, so nobody is told to make one.
+                ("select count(*) from orders where mod(id, 100) = 7 and total > 0", "Filter|")
+                ("select * from orders o1 join orders o2 on o1.total = o2.total limit 5", "Block nested loop join|o2.total = o1.total|5\n")
+            ] {
+                let all = plan_text(s, port, sql, true)
+                for line in std.text.split(lines, " ~~ ") { assert std.text.contains(all, line) || "$port $sql wants $line in $all" == "" }
+                assert !std.text.contains(all, " ((") && !std.text.contains(all, "got 5")
+                let only = plan_text(s, port, sql, false)
+                assert !std.text.starts_with(only, "FAILED") && !std.text.starts_with(only, "NO PLAN") && !std.text.starts_with(only, "MEASURED") || "$port $sql $only" == ""
+            }
+        }
+    }
+}

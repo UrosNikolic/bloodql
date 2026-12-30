@@ -51,6 +51,11 @@ SERVERS = {
     "my80": (56480, "mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b"),
     "my84": (56484, "mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"),
     "my9": (56490, "mysql:9@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96"),
+    "ma106": (56306, "mariadb:10.6@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760"),
+    "ma1011": (56311, "mariadb:10.11@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71"),
+    "ma114": (56314, "mariadb:11.4@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0"),
+    "ma118": (56318, "mariadb:11.8@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8"),
+    "ma131": (56331, "mariadb:13.1@sha256:396c449ce655b679f6abca2ecbcf7c2dfe1df233b3f22d83f2db17d5fcd1006c"),
     "ch24": (56424, "clickhouse/clickhouse-server:24.8@sha256:1ffa82edee000a42c09313bd9f1293d94c570aee74babc1b3ca9983a35fa597b"),
     "ch26": (56426, "clickhouse/clickhouse-server@sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"),
     "ms19": (56619, "mcr.microsoft.com/mssql/server@sha256:e3c2c8911e8f28802fc739927755be889bb28576442a639275f2cf6c4a3dce5e"),
@@ -99,7 +104,12 @@ def running(name):
 
 
 def is_mysql(name):
-    return name.startswith("my")
+    """MySQL and MariaDB, which speak the same language on the line."""
+    return name.startswith(("my", "ma"))
+
+
+def is_mariadb(name):
+    return name.startswith("ma")
 
 
 def is_clickhouse(name):
@@ -142,7 +152,7 @@ def mysql(name, *arguments, database="shop", **options):
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
-    return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
+    return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, "mariadb" if is_mariadb(name) else "mysql", "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
 
 
 def clickhouse(name, *arguments, database="shop", **options):
@@ -315,6 +325,17 @@ def use_certificate(name, which):
             docker("restart", "-t", "5", full)
             wait_until_ready(name)
         return
+    if is_mariadb(name):
+        for kind in ("crt", "key"):
+            with tempfile.NamedTemporaryFile("w") as copy:
+                with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+                    copy.write(f.read())
+                copy.flush()
+                os.chmod(copy.name, 0o644)
+                docker("cp", copy.name, f"{full}:/etc/mysql/lab.{kind}")
+        if running(name):
+            mysql(name, "-e", "flush ssl", database=None)
+        return
     if is_mysql(name):
         for kind in ("crt", "key"):
             with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
@@ -371,7 +392,7 @@ def wait_until_ready(name):
         raise Refused(f"{name} did not start. See docker logs {full}")
     if is_mysql(name):
         for _ in range(900):
-            if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
+            if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mariadb" if is_mariadb(name) else "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
                 return
             time.sleep(0.1)
         raise Refused(f"{name} did not start. See docker logs {full}")
@@ -416,6 +437,25 @@ def script_for(name, file):
     return "".join(kept)
 
 
+def add_ways_in(name):
+    """One user for every way to sign in that MariaDB has and MySQL does not, each only where the version knows it."""
+    if mysql(name, "-Ne", "select user from mysql.user where user = 'edward'").stdout.strip():
+        return
+    grant = "grant select on shop.* to"
+    mysql(name, "-e", f"install soname 'auth_ed25519'; create user edward identified via ed25519 using password('lab-édward'); {grant} edward")
+    if name in ("ma118", "ma131"):
+        mysql(name, "-e", f"install soname 'auth_parsec'; create user parsival identified via parsec using password('lab-pärsec'); {grant} parsival")
+    if name in ("ma114", "ma118", "ma131"):
+        mysql(name, "-e", "install soname 'auth_mysql_sha2'")
+        # It makes the key that unencrypted lines need only when it starts.
+        docker("restart", ours(name))
+        wait_until_ready(name)
+        mysql(name, "-e", f"create user shandy identified via caching_sha2_password using password('lab-sha'); {grant} shandy")
+    # A user of the system inside the container, which PAM asks for the password of.
+    docker("exec", ours(name), "sh", "-c", "useradd paula; echo paula:lab-pam | chpasswd; printf 'auth required pam_unix.so\\naccount required pam_unix.so\\n' > /etc/pam.d/mariadb")
+    mysql(name, "-e", f"install soname 'auth_pam'; create user paula identified via pam; {grant} paula")
+
+
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
     if is_trino(name):
@@ -441,7 +481,7 @@ def add_objects(name):
         return
     if is_mysql(name):
         if not mysql(name, "-Ne", "show databases like 'objects'").stdout.strip():
-            with open(os.path.join(ROOT, "lab", "objects.mysql.sql")) as f:
+            with open(os.path.join(ROOT, "lab", "objects.mariadb.sql" if is_mariadb(name) else "objects.mysql.sql")) as f:
                 mysql(name, database=None, input=f.read())
         return
     if psql(name, "-qAtc", "select 1 from pg_database where datname = 'objects'").stdout.strip():
@@ -496,6 +536,20 @@ def up(name):
         docker("start", container(name))
         wait_until_ready(name)
         trino_token(container(name))
+        return f"{name} is up at {link(name)}"
+    if is_mariadb(name):
+        docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:3306",
+               "-e", f"MARIADB_ROOT_PASSWORD={PASSWORD}", "-e", "MARIADB_DATABASE=shop", image,
+               "--innodb-flush-log-at-trx-commit=0", "--ssl-cert=/etc/mysql/lab.crt", "--ssl-key=/etc/mysql/lab.key",
+               # Off unless somebody turns it on, as most servers have it. The oldest and the newest have it on.
+               f"--performance-schema={'ON' if name in ('ma106', 'ma131') else 'OFF'}")
+        use_certificate(name, "good")
+        docker("start", container(name))
+        wait_until_ready(name)
+        with open(os.path.join(ROOT, "lab", "shop.mysql.sql")) as f:
+            mysql(name, input=f"set @orders = {ORDERS};\n" + f.read())
+        add_objects(name)
+        add_ways_in(name)
         return f"{name} is up at {link(name)}"
     if is_mysql(name):
         old = ["--mysql-native-password=ON"] if name == "my84" else []

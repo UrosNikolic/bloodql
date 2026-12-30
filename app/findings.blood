@@ -285,7 +285,7 @@ priv fn told_not_to(mut w: Work, p: Plan) {
     w.out.push(Finding { whole: true, step: 0, title: "Postgres is told to avoid ${listed(ways)}", why: "${listed(names)} ${if one { "is" } else { "are" }} off, so another way is taken even where this is faster.", help: "Turn ${if one { "it" } else { "them" }} on for this session and measure again.", sql: std.text.join(fix, ";\n"), part: if instead { 1.0 } else { 0.2 } })
 }
 
-priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [], convex: bool = false, server: u64 = 0 }
+priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [], convex: bool = false, server: u64 = 0, limited: bool = false }
 
 /// The step with the name of its table where the statement gave it another one.
 pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
@@ -304,12 +304,24 @@ pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
 /// `convex` says that the tables are Convex's, where an index is a line in convex/schema.ts.
 pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false, server: u64 = 0) -> Vec<Finding> {
     let w = Work { kind, tables: [], convex, server }
+    // MariaDB never says in a plan that a limit ended it early.
+    if kind == .MySql && bloodql.catalog.maria(server) { w.limited = std.text.contains(std.text.replace(std.text.lower(sql), "\n", " "), " limit ") }
     for (alias, schema, table) in bloodql.check.tables(kind, sql) {
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
     if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), .Trino => trino_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else if kind == .Trino { trino_expected(mut w, p) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
+    if kind == .MySql && bloodql.catalog.maria(server) {
+        for i in 0..w.out.len() {
+            if !std.text.starts_with(w.out[i].sql, "create index") || !std.text.contains(w.out[i].sql, "(") { continue }
+            let (_, inside) = halves(w.out[i].sql, " (")
+            // Two of these around something mean that it is worked out, and MariaDB only has indexes over columns.
+            if !std.text.contains(inside, "(") { continue }
+            w.out[i].sql = ""
+            w.out[i].help = "MariaDB has no index over something that is worked out. A computed column with the same words can have one, and then the query asks for that column."
+        }
+    }
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
     while w.out.len() > 0 && out.len() < 6 {
@@ -373,7 +385,7 @@ priv fn sorted_for_few(mut w: Work, p: Plan, i: u64, keys: str, given: f64, want
     let k = i + 1
     while k < p.steps.len() && p.steps[k].depth > p.steps[i].depth { if k + 1 >= p.steps.len() || p.steps[k + 1].depth <= p.steps[k].depth { if leaf is .Some(_) { return }; leaf = .Some(k) }; k += 1 }
     let .Some(from) = leaf else { return }
-    for m in i + 1..from + 1 { let n = std.text.lower(p.steps[m].name); if std.text.contains(n, "aggregate") || std.text.contains(n, "group") || std.text.contains(n, "window") || std.text.contains(n, "unique") { return } }
+    for m in i + 1..from + 1 { let n = std.text.lower(p.steps[m].name); if std.text.contains(n, "aggregate") || std.text.contains(n, "group") || std.text.contains(n, "window") || std.text.contains(n, "temporary") || std.text.contains(n, "unique") { return } }
     let .Some(on) = named_as(w.tables, alias_of(p.steps[from])) else { return }
     let columns: Vec<str> = []
     let same: Vec<Clause> = clauses(filter_of(p, from), on.alias, on.table)
@@ -430,6 +442,7 @@ priv fn misjudged(mut w: Work, p: Plan) {
     // A limit stops a step early, which is no mistake.
     let up = i
     while parent_of(p, up) is .Some(k) { if std.text.starts_with(p.steps[k].name, "Limit") && (s.rows ?? 0.0) < (s.guess ?? 0.0) { return }; up = k }
+    if w.limited && (s.rows ?? 0.0) < (s.guess ?? 0.0) { return }
     let same: Vec<str> = []
     for c in clauses(filter_of(p, i), on.alias, on.table) { if c.how == .Same && c.column != "" && !has_text(same, c.column) { same.push(c.column.clone()) } }
     let together = w.kind == .Postgres && same.len() > 1 && !bloodql.catalog.older(w.server, 100_000)

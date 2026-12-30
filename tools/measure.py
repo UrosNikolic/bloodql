@@ -3332,6 +3332,111 @@ def query_tabs(display, mouse, system, env):
         confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first.startswith("select 8 from pg_class") and copied().startswith("select"))
 
 
+def table_tabs(display, mouse, system, env):
+    """Several tables open at once, with the mouse and the keys a browser has."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "shop.db")
+    db = sqlite3.connect(path)
+    db.executescript("""
+        create table customers (id integer primary key, name text not null);
+        create table orders (id integer primary key, customer integer not null references customers (id), total integer not null);
+        create table notes (id integer primary key, body text);
+        with recursive g (n) as (select 1 union all select n + 1 from g where n < 500) insert into customers select n, 'Customer ' || n from g;
+        with recursive g (n) as (select 1 union all select n + 1 from g where n < 500) insert into orders select n, 501 - n, n * 10 from g;
+        insert into notes values (1, 'one'), (2, 'two');
+    """)
+    db.close()
+    h.start_file(path)
+
+    def control(key, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, "-k", key, "-s", "60", *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def write(text, *keys):
+        subprocess.run(["wtype", "-s", "150", *(["--", text] if text else [])], env=display.env, check=True)
+        for key in keys:
+            subprocess.run(["wtype", "-s", "100", "-k", key], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def tabs():
+        """The names on the tabs, in the top bar."""
+        return [n["name"] for n in h.tree() if n["role"] == "button" and n["box"][1] < 12 and n["box"][0] > 40 and n["name"] and n["box"][2] > 60]
+
+    def shows(table):
+        return h.until(lambda: any(n["name"] == f"Rows of {table}" for n in h.tree()), 4)
+
+    def on(name, side=True):
+        """The middle of a table in the sidebar, or of a tab."""
+        for n in h.tree():
+            if n["role"] == "button" and n["name"].split(",")[0] == name and (n["box"][1] > 60) == side:
+                return int(n["box"][0] + 60), int(n["box"][1] + n["box"][3] / 2)
+        return 0, 0
+
+    def held(name):
+        ctrl = display.holding("ctrl", 0.9)
+        time.sleep(0.35)
+        mouse.click(*on(name))
+        ctrl.wait()
+        time.sleep(0.5)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        h.press("Hands")
+        first = shows("customers")
+        one = tabs()
+        held("orders")
+        confirm("TAB-15", "A click with Ctrl opens a table in a tab of its own", first and one == ["customers"] and shows("orders") and tabs() == ["customers", "orders"], tabs())
+        mouse.click(*on("notes"), 0x112)
+        confirm("TAB-15", "And so does the mouse wheel", shows("notes") and tabs() == ["customers", "orders", "notes"], tabs())
+        h.look("table-tabs")
+        control("Tab", shift=True)
+        back = shows("orders")
+        control("f")
+        write("total > 4000", "Return")
+        filtered = h.sees("100 rows")
+        control("Tab")
+        there = shows("notes")
+        control("Tab", shift=True)
+        confirm("TAB-15", "Ctrl Tab goes from one to the other, and each keeps its filter", back and there and shows("orders") and filtered and h.sees("100 rows"), h.words()[:400])
+        control("t")
+        h.look("table-tabs-ask")
+        write("cust", "Return")
+        confirm("TAB-15", "Ctrl T asks for a table and opens it beside the others", shows("customers") and tabs() == ["customers", "orders", "customers", "notes"], tabs())
+        control("w")
+        less = tabs()
+        control("t", shift=True)
+        confirm("TAB-15", "Ctrl W closes a tab and Ctrl Shift T brings it back", len(less) == 3 and len(tabs()) == 4, (less, tabs()))
+        mouse.click(*on("notes", False), 0x112)
+        time.sleep(0.5)
+        confirm("TAB-15", "The mouse wheel closes a tab that is not on screen", "notes" not in tabs() and len(tabs()) == 3, tabs())
+        for name in ["orders", "notes", "customers", "orders", "notes", "customers"]:
+            held(name)
+        many = tabs()
+        display.resize(900, 560)
+        time.sleep(0.8)
+        h.look("table-tabs-many")
+        display.resize(1440, 900)
+        time.sleep(0.6)
+        confirm("TAB-15", "Many tabs and a small window go together", run.alive() and len(many) >= 6, many)
+        mouse.click(*on("notes", False), 0x111)
+        time.sleep(0.4)
+        h.look("table-tabs-menu")
+        h.press("Close the others")
+        time.sleep(0.5)
+        confirm("TAB-15", "Close the others leaves one", tabs() == ["notes"] and shows("notes"), tabs())
+        held("orders")
+        shows("orders")
+        time.sleep(1.2)
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        h.press("Hands")
+        confirm("TAB-15", "The same tables are open after a start", shows("orders") and tabs() == ["notes", "orders"], tabs())
+        h.look("table-tabs-again")
+
+
 def answers_and_fields(display, mouse, system, env):
     """The rows of a query sorted, as text and as a chart, pinned, edited and asked for with values."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -13445,6 +13550,7 @@ def main():
         (None, filtering_boards),
         (None, a_wall_display),
         (None, query_tabs),
+        (None, table_tabs),
         (None, answers_and_fields),
         (None, keys_and_plans),
         (None, copy_forms),

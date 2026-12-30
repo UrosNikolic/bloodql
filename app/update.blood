@@ -36,6 +36,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.making is .Some(_) { make_close(mut s) }
     rename_close(mut s)
     fire_close(mut s)
+    leave_tabs(mut s)
     drop_rows(mut s)
     swap(mut s)
     drop_rows(mut s)
@@ -99,6 +100,7 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     s.answer = ""
     s.answer_user = ""
     s.trail = []
+    enter_tabs(mut s, c.id)
     remember_password(mut s, c.id, password)
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
     s.session = c.open(secret)
@@ -150,7 +152,7 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
 
 /// The table that was open before a reload, or the first one.
 fn open_first(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
-    if link_follow(mut s) { return }
+    if link_follow(mut s) || wake_tab(mut s) { return }
     let first: Option<u64> = .None
     for i in 0..s.has.objects.len() {
         if s.has.objects[i].form == .Other { continue }
@@ -171,12 +173,23 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
 /// Opens a table without asking for its rows. Whoever sets a filter or a place does that next, and then calls `rows_at_once`.
 fn turn_to_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     if !commit(mut s) { return }
+    settle_table(mut s, i)
+    if s.inside || is_other(s) { load_inside(mut s) }
+    if is_other(s) { return }
+    // The rows follow once the primary key is known.
+    ask_fields(mut s)
+}
+
+/// Makes room for a table. Nothing of the one before is left, and nothing is asked yet.
+fn settle_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.note = ""
     show(mut s, .Data)
     if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
     s.wants_rows = 0
     // The table before may be held by somebody, and this one is not.
     for ticket in [s.wants_fields, s.wants_inside] { if ticket != 0 { bloodql.db.Engines.cancel(s.session, ticket) } }
+    s.wants_fields = 0
+    s.wants_inside = 0
     s.vigil = .None
     drop_rows(mut s)
     s.table = .Some(i)
@@ -198,10 +211,6 @@ fn turn_to_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } 
     s.shape = .None
     through_anew(mut s)
     s.inside_problem = ""
-    if s.inside || is_other(s) { load_inside(mut s) }
-    if is_other(s) { return }
-    // The rows follow once the primary key is known.
-    ask_fields(mut s)
 }
 
 /// When the columns were known before, the rows go with them. If they are different by now, the rows are asked for again.
@@ -323,6 +332,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             s.wants_tables = 0
             s.marks.old = true
             tables_came(mut s, move done)
+            tabs_known(mut s)
             if s.from_last.len() > 0 { let sent = s.was_sent.clone(); tell_kept(mut s, sent) }
         } else if ticket == s.wants_fields {
             s.wants_fields = 0
@@ -544,7 +554,7 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
 }
 
 /// Where something is in a new list.
-priv fn again(all: [bloodql.catalog.Object], o: bloodql.catalog.Object) -> Option<u64> {
+fn again(all: [bloodql.catalog.Object], o: bloodql.catalog.Object) -> Option<u64> {
     for i in 0..all.len { if all[i].name == o.name && all[i].schema == o.schema && all[i].kind == o.kind && all[i].detail == o.detail { return .Some(i) } }
     .None
 }
@@ -579,6 +589,7 @@ fn forget_connection(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.F
     let _ = bloodql.store.save(s.folder, s.connections)
     forget_password(gone)
     recall_forget(s, gone)
+    forget_tabs(mut s, gone)
     panels_forget(s, gone)
     for mark in ["#ssh", "#proxy", "#key"] { forget_password("$gone$mark") }
     bloodql.db.Engines.forget_browser(gone)
@@ -779,7 +790,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
             s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h, row_h(s)), rows, view_h, row_h(s))
         }
-        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
+        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { open_here(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
             let how = next_sort(s, i, false)
             sort_by(mut s, i, how, false)
@@ -1401,6 +1412,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if screen == .Server { if lacks(s, .Server) is .Some(why) { tell(mut s, why); return } }
             if s.boards.wall && screen != .Boards { s.boards.wall = false; c.fullscreen() }
             show(mut s, screen)
+            if screen == .Data && (s.remade || s.stale) { tabs_old(mut s) }
             if screen == .Data && s.remade { s.remade = false; s.stale = false; if s.edits.len() == 0 && s.table is .Some(i) { open_table(mut s, i) } }
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
             if screen == .Data && s.table is .None && s.problem == "" { open_first(mut s) }
@@ -1550,7 +1562,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .MapKeep => { if s.map.typing is .Some(name) { if bloodql.diagram.flat(name) != "" { keep_view(mut s, name.clone()); s.map.typing = .None } } }
         .MapCopy(form) => { let text = map_text(s, form); copy_out(mut s, text, "Copied as $form"); s.map.menu = false }
         .MapSave(form) => { s.map.menu = false; map_save(mut s, form) }
-        .OpenRows(i) => { s.trail = []; open_table(mut s, i) }
+        .OpenRows(i) => open_here(mut s, i)
+        .TableTab(what) => tab_do(mut s, move what, mut c)
         .Keep => keep_query(mut s)
         .PayOwed => { s.owed_waits = false; if pay(mut s) { tell(mut s, "Everything is saved now") } }
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -1703,6 +1716,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if in_draft(s) { draft_again(mut s); return }
             if s.screen == .Schema { s.map.loaded = false; load_map(mut s); return }
             // Tables may have come or gone as well.
+            tabs_old(mut s)
             list_tables(mut s)
             if s.inside || is_other(s) { load_inside(mut s) }
             if is_other(s) { return }

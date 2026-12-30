@@ -8,6 +8,14 @@ Click a table and its rows are there. Scroll as far as you like, even through mi
 - `{filter}` goes to the filter
 - `{follow}` opens the row a foreign key points to, and `{back}` goes back
 
+## Several tables at once
+
+`{table_tab}` or the plus beside the name opens another table in a tab of its own. So does a click on a table in the sidebar with Ctrl held, or Cmd on a Mac, and a click with the mouse wheel. Every tab keeps its filter, its order and the row you were at. `{next_tab}` and `{tab_before}` go from one to the other, `{close_tab}` closes one, and `{reopen}` brings it back.
+
+A click on a table that is open already goes to its tab. Drag a tab out of the window and it becomes a window of its own. The same tabs are open when you come back the next day.
+
+To see an order and its customer at once, right-click the value and choose Open the linked row in a new tab.
+
 ## Filter and sort
 
 Click the name of a column to sort. Write a filter above the rows, such as `total > 100 and status = 'paid'`. It suggests columns, comparisons and values as you type, Tab or Enter takes one, and Ctrl Space shows all of them. For dates, write a day such as `created_at > '2026-12-28'`, or press the button in front of the filter and choose is in the last. Or right-click a value and choose Only rows with this value. Filters you use often can be kept for the table. Then sort by this in the menu of a column sorts by several.

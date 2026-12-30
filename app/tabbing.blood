@@ -1,0 +1,408 @@
+/// Tables that are open beside each other. The one on screen lives in the state itself, and the others wait here as
+/// they were left. Their rows wait with them, so going back to one asks the database nothing.
+namespace bloodql
+
+pub enum TabDo {
+    /// Opens a table in a tab of its own, by its place in the list.
+    Open(u64)
+    /// Opens the row that the chosen cell links to in a tab of its own.
+    Follow
+    /// Looks for the table that gets a new tab.
+    Ask
+    Show(u64), Close(u64), CloseThis, CloseOthers(u64, bool), Step(i64), Reopen
+}
+
+/// An open table that is not on screen. The place in `s.tabs` of the one on screen is empty.
+pub struct OpenTable {
+    pub object: Option<bloodql.catalog.Object> = .None
+    pub place: Option<Place> = .None
+    pub inside: bool = false
+    pub trail: Vec<Place> = []
+    /// A filter that was typed and not applied yet.
+    pub typed: str = ""
+    pub sift: Sift = Sift {}
+    pub fields: Vec<bloodql.catalog.Field> = []
+    pub facts: Vec<bloodql.catalog.Fact> = []
+    pub grid: bloodql.grid.Grid = bloodql.grid.Grid {}
+    /// The rows are the ones that would be read again now, as far as this app knows.
+    pub ready: bool = false
+    /// When it was left, to tell which one nobody has looked at for the longest time.
+    pub left: u64 = 0
+}
+
+/// How many tables keep their rows while they wait, and how many rows all of them have together at most. The others
+/// remember where somebody was and read their rows again.
+priv const KEEPS: u64 = 10
+priv const KEEPS_ROWS: u64 = 500_000
+
+/// The table a tab has open, on screen or not.
+fn tab_object(s: State, i: u64) -> Option<bloodql.catalog.Object> {
+    if i >= s.tabs.len() { return .None }
+    if i != s.tab { return s.tabs[i].object.clone() }
+    match s.table { .Some(k) => if k < s.has.objects.len() { .Some(s.has.objects[k].clone()) } else { .None }, .None => .None }
+}
+
+priv fn tab_filter(s: State, i: u64) -> str { if i == s.tab { s.filtered.clone() } else { match s.tabs[i].place { .Some(p) => p.filter.clone(), .None => "" } } }
+
+/// What a tab is called. Where two tables have the same name it takes more words to tell them apart.
+fn tab_name(s: State, i: u64) -> str {
+    let .Some(o) = tab_object(s, i) else { return "New tab" }
+    let (twin, other) = (false, false)
+    for k in 0..s.tabs.len() { if k != i { if tab_object(s, k) is .Some(p) { if p.name == o.name { if p.schema == o.schema { twin = true } else { other = true } } } } }
+    let name = if other && o.schema != "" { "${o.schema}.${o.name}" } else { o.name.clone() }
+    let filter = tab_filter(s, i)
+    if twin && filter != "" { "$name, $filter" } else { name }
+}
+
+/// The tab that has this table open and is not on screen.
+priv fn tab_with(s: State, i: u64) -> Option<u64> {
+    if i >= s.has.objects.len() { return .None }
+    for k in 0..s.tabs.len() { if k != s.tab { if s.tabs[k].object is .Some(o) { if again(s.has.objects, o) == .Some(i) { return .Some(k) } } } }
+    .None
+}
+
+priv fn free_tab(mut t: OpenTable) needs { bloodql.db.Engines } {
+    if t.grid.handle != 0 { bloodql.db.Engines.free(t.grid.handle) }
+    t.grid = bloodql.grid.Grid {}
+    t.ready = false
+}
+
+/// Takes the open table out of the state. The data screen has to show.
+priv fn park(mut s: State) -> OpenTable needs { bloodql.db.Engines } {
+    let .Some(i) = s.table else { return OpenTable {} }
+    if s.wants_more != 0 { stop_more(mut s) }
+    s.every = false
+    let busy = s.wants_rows != 0 || s.wants_fields != 0 || s.wants_inside != 0 || s.wants_full != 0 || s.through.wants != 0
+    // Rows of Convex follow the database while they are on screen, and these would not.
+    let whole = !busy && s.problem == "" && !s.fields_rough && !s.through.plain && !s.stale && !s.remade && !s.adds_script && !on_convex(s) && (is_other(s) || s.grid.handle != 0)
+    let out = OpenTable { object: .Some(s.has.objects[i].clone()), place: here_now(s), inside: s.inside, ready: whole, left: s.tickets }
+    out.trail = std.mem.replace(mut s.trail, [])
+    if std.text.trim(s.filter) != s.filtered { out.typed = s.filter.clone() }
+    out.sift = std.mem.replace(mut s.sift, Sift {})
+    if whole {
+        out.fields = std.mem.replace(mut s.fields, [])
+        out.facts = std.mem.replace(mut s.facts, [])
+        out.grid = std.mem.replace(mut s.grid, bloodql.grid.Grid {})
+    }
+    s.tickets += 1
+    out
+}
+
+/// Puts a waiting table on screen. False when the database has it no longer.
+priv fn unpark(mut s: State, move t: OpenTable) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(o) = t.object.clone() else { drop_rows(mut s); s.table = .None; return true }
+    let .Some(i) = again(s.has.objects, o) else { free_tab(mut t); return false }
+    s.inside = t.inside
+    if t.ready { settle_table(mut s, i) } else { turn_to_table(mut s, i) }
+    s.trail = std.mem.replace(mut t.trail, [])
+    let typed = t.typed.clone()
+    if t.place.clone() is .Some(p) { stand_at(mut s, p) }
+    if t.ready {
+        s.fields = std.mem.replace(mut t.fields, [])
+        s.facts = std.mem.replace(mut t.facts, [])
+        s.grid = std.mem.replace(mut t.grid, bloodql.grid.Grid {})
+        s.least = 0
+        s.asked_with = AskedWith { filter: s.filtered.clone(), sorts: s.sorts.clone() }
+        if s.selected >= s.grid.rows { s.selected = 0 }
+        read_looks(mut s)
+    } else { rows_at_once(mut s) }
+    s.sift = std.mem.replace(mut t.sift, Sift {})
+    if typed != "" { s.filter = typed }
+    true
+}
+
+/// Only so many tables keep their rows. Those that waited longest let go of them first.
+priv fn trim_tabs(mut s: State) needs { bloodql.db.Engines } {
+    loop {
+        let (many, rows) = (0u64, 0u64)
+        let oldest: Option<u64> = .None
+        for k in 0..s.tabs.len() {
+            if k == s.tab || s.tabs[k].grid.handle == 0 { continue }
+            many += 1
+            rows += s.tabs[k].grid.rows
+            if oldest is .Some(at) { if s.tabs[k].left < s.tabs[at].left { oldest = .Some(k) } } else { oldest = .Some(k) }
+        }
+        if many <= KEEPS && rows <= KEEPS_ROWS { return }
+        let .Some(at) = oldest else { return }
+        let t = std.mem.replace(mut s.tabs[at], OpenTable {})
+        free_tab(mut t)
+        s.tabs[at] = move t
+    }
+}
+
+/// Ready for another tab. False when what is typed in a cell cannot be right.
+priv fn may_turn(mut s: State) -> bool needs { bloodql.db.Engines } {
+    if !commit(mut s) { return false }
+    show(mut s, .Data)
+    if s.stale || s.remade { tabs_old(mut s) }
+    true
+}
+
+fn show_tab(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.tabs.len() || !may_turn(mut s) { return }
+    if i == s.tab { return }
+    let was = s.tab
+    let left = park(mut s)
+    s.tabs[was] = move left
+    let next = std.mem.replace(mut s.tabs[i], OpenTable {})
+    let name = match next.object { .Some(o) => o.name.clone(), .None => "" }
+    s.tab = i
+    if !unpark(mut s, move next) {
+        // Somebody deleted it meanwhile, so its tab goes and the one from before stays.
+        let back = std.mem.replace(mut s.tabs[was], OpenTable {})
+        s.tab = was
+        let _ = unpark(mut s, move back)
+        let _ = s.tabs.remove(i) catch { _ => return }
+        if was > i { s.tab = was - 1 }
+        tell(mut s, "$name is not there any more")
+        return
+    }
+    trim_tabs(mut s)
+}
+
+/// An empty tab right of the one on screen, which waits from now on.
+fn tab_beside(mut s: State) -> bool needs { bloodql.db.Engines } {
+    if !may_turn(mut s) { return false }
+    if s.table is .None { return true }
+    let left = park(mut s)
+    s.tabs[s.tab] = move left
+    s.tab += 1
+    s.tabs.insert(s.tab, OpenTable {}) catch { _ => s.tabs.push(OpenTable {}) }
+    s.inside = false
+    true
+}
+
+fn open_tab(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.has.objects.len() || !tab_beside(mut s) { return }
+    s.trail = []
+    open_table(mut s, i)
+    trim_tabs(mut s)
+}
+
+/// Opens a table where somebody would look for it. That is its own tab when it has one, and the tab on screen otherwise.
+fn open_here(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.table != .Some(i) { if tab_with(s, i) is .Some(k) { show_tab(mut s, k); return } }
+    s.trail = []
+    open_table(mut s, i)
+}
+
+fn close_tab(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.tabs.len() || s.tabs.len() < 2 { return }
+    // Closing the one on screen shows the one after it, or the last one.
+    if i == s.tab { show_tab(mut s, if i + 1 < s.tabs.len() { i + 1 } else { i - 1 }); if i == s.tab { return } }
+    let gone = s.tabs.remove(i) catch { _ => return }
+    if s.tab > i { s.tab -= 1 }
+    free_tab(mut gone)
+    gone.fields = []
+    gone.facts = []
+    if gone.object is .Some(_) { s.tabs_closed.push(move gone) }
+}
+
+/// Opens the table that was closed last, as it was.
+fn reopen_tab(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    while s.tabs_closed.len() > 0 {
+        let t = s.tabs_closed.remove(s.tabs_closed.len() - 1) catch { _ => return }
+        let .Some(o) = t.object.clone() else { continue }
+        if again(s.has.objects, o) is .None { continue }
+        if !tab_beside(mut s) { return }
+        let _ = unpark(mut s, move t)
+        trim_tabs(mut s)
+        return
+    }
+}
+
+fn close_other_tabs(mut s: State, i: u64, right: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.tabs.len() { return }
+    show_tab(mut s, i)
+    if s.tab != i { return }
+    let at = s.tabs.len()
+    while at > 0 { at -= 1; if at > s.tab || (at < s.tab && !right) { close_tab(mut s, at) } }
+}
+
+/// Something was written, so what waits may be older than the database. Each reads its rows again when it shows.
+fn tabs_old(mut s: State) needs { bloodql.db.Engines } {
+    for k in 0..s.tabs.len() {
+        let t = std.mem.replace(mut s.tabs[k], OpenTable {})
+        free_tab(mut t)
+        s.tabs[k] = move t
+    }
+}
+
+/// The list of tables is new. Tabs of tables that are gone close, and one that was renamed by a change here comes along.
+fn tabs_known(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if !s.listed || s.tabs.len() < 2 { return }
+    let at = s.tabs.len()
+    while at > 0 {
+        at -= 1
+        if at == s.tab { continue }
+        let gone = match s.tabs[at].object { .Some(o) => again(s.has.objects, o) is .None, .None => true }
+        if !gone { continue }
+        let t = s.tabs.remove(at) catch { _ => return }
+        free_tab(mut t)
+        if s.tab > at { s.tab -= 1 }
+    }
+    // The one on screen went as well, so the one beside it shows.
+    if s.table is .None && s.problem == "" && s.screen == .Data && s.tabs.len() > 1 {
+        let i = s.tab
+        show_tab(mut s, if i + 1 < s.tabs.len() { i + 1 } else { i - 1 })
+        if s.tab != i { let _ = s.tabs.remove(i) catch { _ => return }; if s.tab > i { s.tab -= 1 } }
+    }
+}
+
+/// A table has another name now, in every tab that has it.
+fn tabs_renamed(mut s: State, schema: str, was: str, now: str) {
+    for k in 0..s.tabs.len() { if s.tabs[k].object.clone() is .Some(o) { if o.name == was && o.schema == schema {
+        o.name = now.clone()
+        s.tabs[k].object = .Some(move o)
+        if s.tabs[k].place is .Some(_) { s.tabs[k].ready = false }
+    } } }
+}
+
+/// The tabs of a connection that somebody leaves. They are there again when it opens the next time.
+fn leave_tabs(mut s: State) needs { bloodql.db.Engines } {
+    let id = connection_id(s)
+    if id != "" && s.tabs.len() > 1 {
+        // Rows do not outlive the connection.
+        if s.screen != .Queries { let on = park(mut s); s.tabs[s.tab] = move on } else { swap(mut s); let on = park(mut s); swap(mut s); s.tabs[s.tab] = move on }
+        tabs_old(mut s)
+        forget_tabs(mut s, id)
+        let mine = std.mem.replace(mut s.tabs, [])
+        for k in 0..mine.len() { mine[k].fields = []; mine[k].facts = [] }
+        s.tabs_of.push((id, move mine, s.tab))
+    }
+    tabs_old(mut s)
+    s.tabs = [OpenTable {}]
+    s.tab = 0
+    s.tabs_closed = []
+}
+
+/// Puts the tabs of a connection back, before its list of tables is there.
+fn enter_tabs(mut s: State, id: str) {
+    for k in 0..s.tabs_of.len() { if s.tabs_of[k].0 == id && id != "" {
+        let one = s.tabs_of.remove(k) catch { _ => return }
+        s.tab = one.2
+        s.tabs = std.mem.replace(mut one.1, [])
+        return
+    } }
+}
+
+/// Opens what the tab on screen had open the last time. False when there is nothing like that.
+fn wake_tab(mut s: State) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.tab >= s.tabs.len() || s.tabs[s.tab].object is .None { return false }
+    let t = std.mem.replace(mut s.tabs[s.tab], OpenTable {})
+    unpark(mut s, move t)
+}
+
+// Which tables are open, written down beside the queries of a window. Versions without tabs for tables take these for
+// queries that they do not have, and leave them out.
+
+/// The tabs of every connection that had several, a connection a line. They come back whenever it opens.
+fn tabs_text(s: State) -> str {
+    let out = ""
+    let put = tab_lines(s)
+    if put.len() > 0 { out.push("${connection_id(s)}\t${plain(std.text.join(put, "\u{1f}"))}\n") }
+    for one in s.tabs_of { if one.1.len() > 1 { out.push("${one.0}\t${plain(std.text.join(waiting_lines(one.1, one.2), "\u{1f}"))}\n") } }
+    out
+}
+
+/// Reads what `tabs_text` wrote.
+fn wake_tabs(mut s: State) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${s.folder}/tabs.tsv") catch { _ => return }
+    for line in std.text.split(text, "\n") {
+        let p = std.text.split(line, "\t")
+        if p.len() == 2 && p[0] != "" { read_tabs(mut s, p[0], std.text.split(p[1], "\u{1f}")) }
+    }
+}
+
+fn forget_tabs(mut s: State, id: str) {
+    let rest: Vec<(str, Vec<OpenTable>, u64)> = []
+    let had = std.mem.replace(mut s.tabs_of, [])
+    while had.len() > 0 { let one = had.remove(0) catch { _ => break }; if one.0 != id { rest.push(move one) } }
+    s.tabs_of = move rest
+}
+
+priv const PART: str = "\u{1e}"
+
+priv fn tab_line(o: bloodql.catalog.Object, inside: bool, on: bool) -> str {
+    "$PART${o.schema}$PART${o.name}$PART${o.kind}$PART${o.detail}$PART${if inside { "s" } else { "" }}${if on { "*" } else { "" }}"
+}
+
+priv fn waiting_lines(list: [OpenTable], on: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..list.len { if list[k].object is .Some(o) { out.push(tab_line(o, list[k].inside, k == on)) } }
+    out
+}
+
+fn tab_lines(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.tabs.len() < 2 { return out }
+    for k in 0..s.tabs.len() {
+        let .Some(o) = tab_object(s, k) else { continue }
+        let inside = if k == s.tab { s.inside } else { s.tabs[k].inside }
+        out.push(tab_line(o, inside, k == s.tab))
+    }
+    out
+}
+
+/// Keeps the tabs that `tab_lines` wrote until their connection opens. Whatever else is in the list is left out.
+fn read_tabs(mut s: State, id: str, lines: [str]) {
+    let list: Vec<OpenTable> = []
+    let on = 0u64
+    for line in lines {
+        if !std.text.starts_with(line, PART) { continue }
+        let p = std.text.split(line, PART)
+        if p.len() != 6 { continue }
+        if std.text.contains(p[5], "*") { on = list.len() }
+        list.push(OpenTable { object: .Some(bloodql.catalog.Object { schema: p[1].clone(), name: p[2].clone(), kind: p[3].clone(), detail: p[4].clone() }), inside: std.text.contains(p[5], "s") })
+    }
+    if list.len() < 2 { return }
+    forget_tabs(mut s, id)
+    s.tabs_of.push((id.clone(), move list, on))
+}
+
+fn tab_do(mut s: State, move what: TabDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let table = std.time.Duration { ns: 0 }
+    match what {
+        .Open(i) => open_tab(mut s, i)
+        .Follow => { follow_cell(mut s, true) }
+        .Ask => { if s.current is .None || s.has.objects.len() == 0 { return }; hunt_do(mut s, .Open, mut c); if s.hunt.open { s.hunt.beside = true; s.hunt.knew = 0xffff_ffffu64; hunt_again(mut s) }; return }
+        .Show(i) => show_tab(mut s, i)
+        .Close(i) => close_tab(mut s, i)
+        .CloseThis => { let i = s.tab; close_tab(mut s, i) }
+        .CloseOthers(i, right) => close_other_tabs(mut s, i, right)
+        .Step(by) => { let n = s.tabs.len().to_i64(); if n > 1 { show_tab(mut s, ((s.tab.to_i64() + by + n) % n).to_u64()) } }
+        .Reopen => reopen_tab(mut s)
+    }
+    if s.table is .Some(_) && !is_other(s) { c.after(table, .FocusTable) }
+}
+
+/// A tab for the strip.
+fn table_faces(s: State) -> Vec<TabFace> {
+    let out: Vec<TabFace> = []
+    for i in 0..s.tabs.len() {
+        let icon: bloodql.icons.Icon = match tab_object(s, i) { .Some(o) => icon_of(o), .None => .Table }
+        let lamp: Lamp = if i == s.tab && s.wants_rows != 0 && s.waited > 3 { .Runs } else { .Dark }
+        out.push(TabFace { label: tab_name(s, i), icon, lamp, shows: .TableTab(.Show(i)), closes: if s.tabs.len() > 1 { .Some(Msg.TableTab(.Close(i))) } else { .None }, about: .TableTab(i) })
+    }
+    out
+}
+
+/// Moves a tab into another window, which opens it once it knows the tables. Its rows are read again there.
+fn lift_tab(mut s: State, mut to: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.tabs.len() || !may_turn(mut s) { return }
+    let one = OpenTable { object: tab_object(s, i) }
+    if i == s.tab {
+        one.place = here_now(s)
+        one.inside = s.inside
+        one.trail = s.trail.clone()
+        if std.text.trim(s.filter) != s.filtered { one.typed = s.filter.clone() }
+    } else {
+        one.place = s.tabs[i].place.clone()
+        one.inside = s.tabs[i].inside
+        one.trail = s.tabs[i].trail.clone()
+        one.typed = s.tabs[i].typed.clone()
+    }
+    close_tab(mut s, i)
+    forget_tabs(mut to, connection_id(s))
+    to.tabs_of.push((connection_id(s), [move one], 0))
+}

@@ -128,6 +128,7 @@ pub enum Msg {
     AnswerFace(Face), ChartUse(str), ChartBy(u64), ChartShow(u64), ChartOver(Option<u64>), ChartTo(u64), CopyLines, Pin, Unpin, PinOnly(bool),
     RunAll, PickAnswer(u64), NextAnswer(i64), GoOn(bool), Suggest(bool), Alias(bool), VimOn(bool), VimLate(u64), SettingsPage(SetPage), HandOn(bool), EndOpen(bool), LeaveWith(bool), LeaveStay, TidySet(str, str), VimFirst(bool), VimCursor(bool), VimSet(u64, bool), VimWait(u64), VimLine(u64, str), VimSave(u64), VimNext(u64), VimDrop(u64), VimTake, OfferTake(u64), OfferWheel(f32)
     ShowDesk(u64), CloseDesk(u64), CloseThis, NextDesk(i64), Reopen
+    TableTab(TabDo)
     /// Writes the open query to its file.
     Keep
     /// Starts naming the open query, or types its name.
@@ -268,6 +269,11 @@ pub struct State {
     reading: Option<Reading> = .None
     /// The tables somebody came through by following links, and how many rows the last one had.
     trail: Vec<Place> = []
+    /// Open tables and which one is on screen, the ones closed before, and those of connections that are not open.
+    tabs: Vec<OpenTable> = [OpenTable {}]
+    tab: u64 = 0
+    tabs_closed: Vec<OpenTable> = []
+    tabs_of: Vec<(str, Vec<OpenTable>, u64)> = []
     least: u64 = 0
     tip: Option<Tip> = .None
     hint: Option<Hint> = .None
@@ -748,6 +754,11 @@ priv fn here_chip(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     say_input(mut v, "Switch the database")
 }
 
+/// What the top bar has left for tabs.
+priv fn strip_room(s: State, wide: f32) -> f32 {
+    wide - ((if std.os.macos() { 84.0f32 } else { 7.0f32 }) + 30.0 + 8.0 + chip_w(s) + 32.0 + 14.0 + 76.0 + (if waiting(s) > 0 { 140.0 } else { 0.0 }) + (if s.renew.ready != "" || s.renew.news is .Some(_) { 136.0 } else { 0.0 }))
+}
+
 fn top_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let tab = v.style(ui.Style { bg: .Some(t.on), radius: 15.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 13.0, bottom: 0.0 } })
     let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
@@ -759,8 +770,7 @@ fn top_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         }
         here_chip(s, t, mut v)
         if s.screen == .Queries && s.current is .Some(_) {
-            let taken = (if std.os.macos() { 84.0f32 } else { 7.0f32 }) + 30.0 + 8.0 + chip_w(s) + 32.0 + 14.0 + 76.0 + (if waiting(s) > 0 { 140.0 } else { 0.0 }) + (if s.renew.ready != "" || s.renew.news is .Some(_) { 136.0 } else { 0.0 })
-            query_tabs(s, v.vp().w - taken, t, mut v)
+            tab_strip(query_faces(s), s.desk, strip_room(s, v.vp().w), can_part(s), .NewQuery, t, mut v)
         } else if s.screen == .Boards {
             v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
                 bloodql.icons.draw(mut v, "icon", .Board, 15.0, t.mid)
@@ -781,11 +791,8 @@ fn top_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 bloodql.icons.draw(mut v, "icon", .Plug, 15.0, tab_ink(s, t))
                 v.text("name", "Agents", name)
             }
-        } else if s.table is .Some(open) {
-            v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
-                bloodql.icons.draw(mut v, "icon", icon_of(s.has.objects[open]), 15.0, tab_ink(s, t))
-                v.text("name", s.has.objects[open].name, name)
-            }
+        } else if s.table is .Some(_) || s.tabs.len() > 1 {
+            tab_strip(table_faces(s), s.tab, strip_room(s, v.vp().w), can_part(s) && !is_other(s), .TableTab(.Ask), t, mut v)
         }
         let count = waiting(s)
         if count > 0 {
@@ -1000,7 +1007,7 @@ priv fn tables_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                     if why != "" { v.text("why", bloodql.board.fit(why, 110.0, 11.5, 1), count); return }
                     if o.rows is .Some(n) { v.text("count", short(n), count) } else if o.form == .Other && o.detail != "" && !std.text.starts_with(o.detail, "(") { v.text("count", o.detail, count) }
                 }
-                list_input(mut v, .Object(i))
+                list_input(mut v, .Object(i), s.screen == .Data)
                 if on && s.screen == .Data && s.open && s.fields.len() > 0 {
                     v.row("columns", ui.Box { pad: ui.Insets { left: if schemas { 32.0 } else { 14.0 }, top: 2.0, right: 0.0, bottom: 5.0 } }) { mut v =>
                         let guide = v.style(ui.Style { bg: .Some(t.line) })
@@ -1903,6 +1910,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     if s.screen == .Data {
         press(mut v, s, "back") { .GoBack }
         press(mut v, s, "follow") { .Follow }
+        press(mut v, s, "table_tab") { .TableTab(.Ask) }
+        press(mut v, s, "reopen") { .TableTab(.Reopen) }
+        press(mut v, s, "close_tab") { .TableTab(.CloseThis) }
+        press(mut v, s, "next_tab") { .TableTab(.Step(1)) }
+        press(mut v, s, "tab_before") { .TableTab(.Step(-1)) }
         if !s.editing && !s.inside { press(mut v, s, "filter") { .FocusFilter } }
         press(mut v, s, "add_row") { .AddRow }
         press(mut v, s, "copy_row") { .CopyAsNew }

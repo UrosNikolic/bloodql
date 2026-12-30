@@ -13,6 +13,8 @@ pub enum WinDo {
     Place(u64), Thing(u64), Query(u64), Board(u64)
     /// An open tab, which moves there with its rows and whatever runs in it.
     Desk(u64)
+    /// An open table, which moves there with its filter and its place.
+    Leaf(u64)
     /// A tab that is held by the mouse, how far it is from where it was taken, and whether it was let go.
     Pull { desk: u64, x: f32, y: f32, far: f32, done: bool, over: bool }
 }
@@ -32,6 +34,8 @@ pub struct App {
     pub sends: Vec<(u64, Msg)> = []
     /// What the file of open windows says.
     pub wrote: str = ""
+    /// And what is in the one with the open tables.
+    pub wrote_tabs: str = ""
 }
 
 /// The library opens sixteen at most.
@@ -54,10 +58,11 @@ fn prefs_to_keep(s: State) -> bloodql.settings.Settings needs { std.sys.Fs } {
 fn window_do(mut s: State, move does: WinDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     if does is .Pull { desk, x, y, far, done, over } {
         s.pull = .None
-        if over || desk >= s.desks.len() { return }
+        let tables = s.screen == .Data
+        if over || desk >= (if tables { s.tabs.len() } else { s.desks.len() }) { return }
         let out = far > PULL_FAR
         if !done { s.pull = .Some(Pulled { desk, x, y, out }); return }
-        if out { window_do(mut s, .Desk(desk), mut c) }
+        if out && tables && s.tabs.len() < 2 { window_do(mut s, .Same, mut c) } else if out { window_do(mut s, if tables { .Leaf(desk) } else { .Desk(desk) }, mut c) }
         return
     }
     s.pop = .None
@@ -121,6 +126,7 @@ fn open_window(mut a: App, i: u64, does: WinDo) needs { bloodql.db.Engines, std.
     match does {
         .Same => if a.wins[i].table is .Some(k) { stand(mut s, a.wins[i], k) }
         .Thing(k) => stand(mut s, a.wins[i], k)
+        .Leaf(k) => lift_tab(mut a.wins[i], mut s, k)
         .Diagram => s.screen = .Schema
         .Query(_) | .Desk(_) => s.screen = .Queries
         .Board(_) => s.screen = .Boards
@@ -266,6 +272,12 @@ fn shut_window(mut a: App, i: u64) needs { bloodql.db.Engines, std.sys.Clock, st
     if !a.wins[0].main {
         // The next one looks after the files now.
         a.wins[0].main = true
+        while s.tabs_of.len() > 0 {
+            let one = s.tabs_of.remove(0) catch { _ => break }
+            let known = one.0 == connection_id(a.wins[0])
+            for had in a.wins[0].tabs_of { if had.0 == one.0 { known = true } }
+            if !known { a.wins[0].tabs_of.push(move one) }
+        }
         keep_settings(mut a.wins[0], true)
         keep_desks(a.wins[0])
     }
@@ -371,7 +383,7 @@ fn my_own(s: State, move read: bloodql.settings.Settings) -> bloodql.settings.Se
 
 // Windows come back when the app starts again. The file has a line for each of them.
 
-priv fn plain(text: str) -> str { std.text.replace(std.text.replace(text, "\t", " "), "\n", " ") }
+fn plain(text: str) -> str { std.text.replace(std.text.replace(text, "\t", " "), "\n", " ") }
 
 priv fn screen_name(s: Screen) -> str { match s { .Data => "data", .Schema => "schema", .Queries => "queries", .Boards => "boards", .Server => "server", .Agents => "agents" } }
 
@@ -383,6 +395,7 @@ fn window_line(s: State) -> str {
     if s.screen == .Boards { thing = s.boards.name.clone() } else if s.table is .Some(i) { if i < s.has.objects.len() { schema = s.has.objects[i].schema.clone(); thing = s.has.objects[i].name.clone() } } else { schema = s.first_in.clone(); thing = s.first.clone() }
     let tabs = ""
     for k in 0..s.desks.len() { let name = desk_name(s, k); if name != "" { if tabs != "" { tabs.push("\u{1f}") }; tabs.push(plain(name)) } }
+    for one in tab_lines(s) { if tabs != "" { tabs.push("\u{1f}") }; tabs.push(plain(one)) }
     let at = if s.stands is .Some(p) { "${p.0}\t${p.1}" } else { "\t" }
     // Its size does not depend on how large everything is drawn.
     let (w, h) = (s.win.w * s.letters.size.to_f32() / 100.0, s.win.h * s.letters.size.to_f32() / 100.0)
@@ -398,6 +411,8 @@ fn windows_text(a: App) -> str {
 fn keep_windows(mut a: App) needs { std.sys.Fs } {
     // A second app that runs beside this one leaves the file to the first.
     if !a.wins[0].keeps { return }
+    let tabs = tabs_text(a.wins[0])
+    if tabs != a.wrote_tabs { std.sys.Fs.write_atomic("${a.wins[0].folder}/tabs.tsv", tabs) catch { _ => () }; a.wrote_tabs = move tabs }
     let text = windows_text(a)
     if text == a.wrote { return }
     std.sys.Fs.write_atomic("${a.wins[0].folder}/windows.tsv", text) catch { _ => return }
@@ -433,6 +448,7 @@ fn window_back(mut s: State, line: str) -> bool needs { bloodql.db.Engines, std.
             }
         }
     }
+    read_tabs(mut s, one.id, std.text.split(p[7], "\u{1f}"))
     enter(mut s, one, "")
     if to == .Boards { for name in s.boards.names.clone() { if name == p[3] { open_board(mut s, name) } } } else { s.first_in = p[2].clone(); s.first = p[3].clone() }
     true
@@ -474,15 +490,15 @@ fn window_title(s: State) -> str {
 /// A tab that is pulled out follows the pointer.
 fn pulled_tab(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let .Some(p) = s.pull else { return }
-    if !p.out || p.desk >= s.desks.len() { return }
-    let name = desk_name(s, p.desk)
-    let label = if name == "" { "New query" } else { bloodql.library.split_name(name).1 }
+    let faces = if s.screen == .Data { table_faces(s) } else { query_faces(s) }
+    if !p.out || p.desk >= faces.len() { return }
+    let label = faces[p.desk].label.clone()
     let x = std.num.clamp<f32>(p.x + 12.0, 0.0, std.f32.max(s.win.w - 300.0, 0.0))
     let y = std.num.clamp<f32>(p.y + 12.0, 0.0, std.f32.max(s.win.h - 50.0, 0.0))
     v.col("pulled", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
         let card = v.style(ui.Style { bg: .Some(t.on), border: .Some(t.edge), border_w: 1.0, radius: 15.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 13.0, bottom: 0.0 } })
         v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 7.0, style: card }) { mut v =>
-            bloodql.icons.draw(mut v, "icon", .Query, 15.0, t.mid)
+            bloodql.icons.draw(mut v, "icon", faces[p.desk].icon, 15.0, t.mid)
             v.text("name", bloodql.board.fit(label, 160.0, 13.0, 1), ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink))
             v.text("where", "New window", ink(mut v, 12.5, bloodql.theme.SANS, t.mid))
         }

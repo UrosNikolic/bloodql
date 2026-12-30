@@ -331,7 +331,42 @@ fn tab_places(n: u64, on: u64, room: f32) -> (f32, u64, u64) {
     (each, if on >= fits { on + 1 - fits } else { 0 }, fits)
 }
 
-fn query_tabs(s: State, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+/// The same where the chosen tab gets `own` for its whole name and the others share what is left. How wide they are, how wide
+/// it is, the first one that shows, and how many do.
+fn strip_places(n: u64, on: u64, room: f32, own: f32) -> (f32, f32, u64, u64) {
+    let own = std.f32.clamp(own, TAB_LEAST, TAB_MOST)
+    if n < 2 { return (own, own, 0, n) }
+    let left = std.f32.max(room - own - 4.0, 0.0)
+    let each = std.f32.clamp((left / (n - 1).to_f32()).floor() - 4.0, TAB_LEAST, TAB_MOST)
+    let fits = (left / (each + 4.0)).to_u64() + 1
+    if n <= fits { return (each, std.f32.max(own, each), 0, n) }
+    // A button for the rest takes some room as well.
+    let many = std.num.max<u64>((std.f32.max(left - 32.0, 0.0) / (each + 4.0)).to_u64() + 1, 1)
+    (each, own, if on >= many { on + 1 - many } else { 0 }, many)
+}
+
+/// What the light on a tab says. `Runs` is work that goes on, `Open` a transaction that waits, and the last two came to an end
+/// while somebody was elsewhere.
+@derive(Copy, Eq)
+enum Lamp { Dark, Runs, Open, Done, Bad }
+
+/// One tab as the strip draws it, for queries and for tables.
+struct TabFace { label: str, icon: bloodql.icons.Icon, lamp: Lamp, shows: Msg, closes: Option<Msg>, about: Subject }
+
+fn query_faces(s: State) -> Vec<TabFace> {
+    let out: Vec<TabFace> = []
+    for i in 0..s.desks.len() {
+        let name = desk_name(s, i)
+        let (runs, failed, news) = if i == s.desk { (s.wants_query != 0, false, false) } else { (s.desks[i].wants != 0, s.desks[i].failed, s.desks[i].news) }
+        let waits = desk_open(s, i)
+        let lamp: Lamp = if runs { .Runs } else if !news && !waits { .Dark } else if waits && !failed { .Open } else if failed { .Bad } else { .Done }
+        out.push(TabFace { label: if name == "" { "New query" } else { bloodql.library.split_name(name).1 }, icon: .Query, lamp, shows: .ShowDesk(i), closes: .Some(Msg.CloseDesk(i)), about: .Tab(i) })
+    }
+    out
+}
+
+/// Tabs beside each other, with a button for another one. `parts` lets somebody pull one out into a window of its own.
+fn tab_strip(faces: [TabFace], chosen: u64, room: f32, parts: bool, adds: Msg, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let strip = v.style(ui.Style { bg: .Some(t.bg), radius: 16.0, pad: ui.Insets.xy(2.0, 0.0) })
     let on = v.style(ui.Style { bg: .Some(t.on), radius: 14.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 0.0 }, clip_children: true })
     let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 14.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 4.0, bottom: 0.0 }, clip_children: true })
@@ -342,40 +377,40 @@ fn query_tabs(s: State, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
     let open = v.style(ui.Style { border: .Some(t.number), border_w: 1.5, radius: 3.5 })
     let done = v.style(ui.Style { bg: .Some(t.quote), radius: 3.0 })
     let bad = v.style(ui.Style { bg: .Some(t.red), radius: 3.0 })
-    let (w, first, many) = tab_places(s.desks.len(), s.desk, room)
+    let need = if chosen < faces.len { bloodql.board.text_width(faces[chosen].label, 13.0, 1).to_f32() + 66.0 } else { 0.0f32 }
+    let (each, own, first, many) = strip_places(faces.len, chosen, room, need)
     v.row("tabs", ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 4.0, style: strip }) { mut v =>
         for k in 0..many {
             let i = first + k
-            let here = i == s.desk
-            let name = desk_name(s, i)
-            let label = if name == "" { "New query" } else { bloodql.library.split_name(name).1 }
-            let waits = desk_open(s, i)
-            let (runs, failed, news) = if here { (s.wants_query != 0, false, false) } else { (s.desks[i].wants != 0, s.desks[i].failed, s.desks[i].news) }
+            let here = i == chosen
+            let f: view TabFace = faces[i]
+            let w = if here { own } else { each }
             v.row_at("tab", i, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, gap: 8.0, style: if here { on } else { off } }) { mut v =>
-                v.on_click(.ShowDesk(i))
-                if can_part(s) { v.on_drag { e =>
+                v.on_click(f.shows.clone())
+                if parts { let shows = f.shows.clone(); v.on_drag { e =>
                     let far = std.f32.max(e.y - e.rect.y - e.rect.h, e.rect.y - e.y)
                     let still = (e.x - e.start_x).abs() < 4.0 && (e.y - e.start_y).abs() < 4.0
-                    if still && e.kind is .End { .Some(Msg.ShowDesk(i)) } else { .Some(Msg.Window(.Pull { desk: i, x: e.x, y: e.y, far, done: e.kind is .End, over: e.kind is .Cancel })) }
+                    if still && e.kind is .End { .Some(shows.clone()) } else { .Some(Msg.Window(.Pull { desk: i, x: e.x, y: e.y, far, done: e.kind is .End, over: e.kind is .Cancel })) }
                 } }
                 chosen_one(mut v, here)
                 let tight = w < 132.0
-                if runs || news || waits {
-                    v.row("dot", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center, justify: .Center }) { mut v => v.rect("one", ui.Box { w: fixed(7.0), h: fixed(7.0), style: if runs { busy } else if waits && !failed { open } else if failed { bad } else { done } }) }
-                } else { v.row("icon", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center, justify: .Center }) { mut v => bloodql.icons.draw(mut v, "icon", .Query, 15.0, if here { t.mid } else { t.dim }) } }
-                let shuts = here || !tight
+                if f.lamp != .Dark {
+                    v.row("dot", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center, justify: .Center }) { mut v => v.rect("one", ui.Box { w: fixed(7.0), h: fixed(7.0), style: match f.lamp { .Runs => busy, .Open => open, .Bad => bad, _ => done } }) }
+                } else { v.row("icon", ui.Box { w: fixed(18.0), h: fixed(18.0), align: .Center, justify: .Center }) { mut v => bloodql.icons.draw(mut v, "icon", f.icon, 15.0, if here { t.mid } else { t.dim }) } }
+                let shuts = f.closes is .Some(_) && (here || !tight)
                 let wide = w - 6.0 - 4.0 - 26.0 - (if shuts { 28.0 } else { 6.0 })
-                line(mut v, "name", bloodql.board.fit(label, wide.to_f64(), 13.0, if here { 1 } else { 0 }), if here { bright } else { quiet })
-                if shuts { v.row("close", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: small }) { mut v =>
-                    v.on_click(.CloseDesk(i))
+                line(mut v, "name", bloodql.board.fit(f.label, wide.to_f64(), 13.0, if here { 1 } else { 0 }), if here { bright } else { quiet })
+                if f.closes.clone() is .Some(closes) { if shuts { v.row("close", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(closes.clone())
                     bloodql.icons.draw(mut v, "icon", .Close, 11.0, t.dim)
-                } }
+                } } }
             }
-            list_input(mut v, .Tab(i))
+            list_input(mut v, f.about)
         }
         let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 14.0 })
+        if many < faces.len { v.row("rest", ui.Box { h: .Hug, w: .Hug }) { mut v => more_button(mut v, t, .TabList) } }
         v.row("new", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: round }) { mut v =>
-            v.on_click(.NewQuery)
+            v.on_click(adds.clone())
             bloodql.icons.draw(mut v, "icon", .Plus, 14.0, t.mid)
         }
     }
@@ -385,6 +420,13 @@ test "TAB-01 tabs shrink before any is left out, and the open one always shows" 
     for (n, on, room, want) in [(1u64, 0u64, 900.0f32, "190 0 1"), (4, 3, 900.0, "190 0 4"), (8, 7, 900.0, "108 0 8"), (20, 0, 900.0, "104 0 8"), (20, 19, 900.0, "104 12 8"), (20, 9, 900.0, "104 2 8"), (3, 2, 50.0, "104 2 1")] {
         let (w, first, many) = tab_places(n, on, room)
         assert "$n $on ${w.to_u64()} $first $many" == "$n $on $want"
+    }
+}
+
+test "TAB-16 the open tab has room for its name, and a list takes what does not fit" {
+    for (n, on, room, own, want) in [(1u64, 0u64, 900.0f32, 150.0f32, "150 150 0 1"), (4, 3, 900.0, 120.0, "190 190 0 4"), (7, 6, 900.0, 180.0, "115 180 0 7"), (20, 0, 900.0, 180.0, "104 180 0 7"), (20, 19, 900.0, 180.0, "104 180 13 7"), (3, 2, 50.0, 400.0, "104 190 2 1")] {
+        let (each, mine, first, many) = strip_places(n, on, room, own)
+        assert "$n $on ${each.to_u64()} ${mine.to_u64()} $first $many" == "$n $on $want"
     }
 }
 

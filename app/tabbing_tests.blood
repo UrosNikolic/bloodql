@@ -1,0 +1,266 @@
+/// Tables in tabs, over a real file.
+namespace bloodql
+
+priv fn tab_shop(dir: str) -> bloodql.connection.Connection needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let c = bloodql.connection.Connection { id: "tabs", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", access: .Ask }
+    let empty: Vec<u8> = []
+    std.sys.Fs.write("$dir/shop.db", empty) catch { _ => assert false }
+    let rows = "with recursive g (n) as (select 1 union all select n + 1 from g where n < 500)"
+    make(1, c.target(), [
+        "create table customers (id integer primary key, name text not null)"
+        "create table orders (id integer primary key, customer integer not null references customers (id), total integer not null)"
+        "create table notes (id integer primary key, body text)"
+        "insert into customers $rows select n, 'Customer ' || n from g"
+        "insert into orders $rows select n, 501 - n, n * 10 from g"
+        "insert into notes values (1, 'one'), (2, 'two')"
+    ])
+    c
+}
+
+/// The place of a table in the list.
+priv fn at_name(s: State, name: str) -> u64 {
+    for i in 0..s.has.objects.len() { if s.has.objects[i].name == name { return i } }
+    assert false
+    0
+}
+
+/// The names of all tabs, with a star at the one on screen.
+priv fn tabs_said(s: State) -> str {
+    let out = ""
+    for i in 0..s.tabs.len() { if i > 0 { out.push(" ") }; out.push(tab_name(s, i)); if i == s.tab { out.push("*") } }
+    out
+}
+
+test "TAB-08 tables stay open beside each other, each as it was left" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = tab_shop(dir)
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        assert tabs_said(s) == "orders*"
+        s.filter = "total > 1000"
+        s.filtered = "total > 1000"
+        s.sorts = [("id", true)]
+        load_rows(mut s)
+        all_here(mut s)
+        s.selected = 7
+        s.column = 2
+        s.x = 90.0
+        let rows = s.grid.rows
+        let handle = s.grid.handle
+        open_tab(mut s, at_name(s, "customers"))
+        all_here(mut s)
+        assert tabs_said(s) == "orders customers*"
+        assert s.filtered == "" && s.selected == 0 && s.grid.handle != handle
+        // Back at the first one nothing is asked, and everything is where it was.
+        show_tab(mut s, 0)
+        assert s.wants_rows == 0 && s.wants_fields == 0
+        assert s.grid.handle == handle && s.grid.rows == rows && s.filtered == "total > 1000" && s.sorts == [("id", true)]
+        assert s.selected == 7 && s.column == 2 && s.x == 90.0 && s.fields.len() == 3
+        // A click on a table that has a tab goes there, and one that has none takes the place of the one on screen.
+        open_here(mut s, at_name(s, "customers"))
+        assert tabs_said(s) == "orders customers*" && s.wants_rows == 0
+        open_here(mut s, at_name(s, "notes"))
+        all_here(mut s)
+        assert tabs_said(s) == "orders notes*" && s.grid.rows == 2
+        // The same table twice is told apart by its filter.
+        open_tab(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        assert tabs_said(s) == "orders, total > 1000 notes orders*"
+        leave(mut s)
+    }
+}
+
+test "TAB-09 tabs close, come back and never leave the screen empty" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = State { folder: "" }
+        enter(mut s, tab_shop(dir), "")
+        all_here(mut s)
+        for name in ["orders", "customers", "notes"] {
+            if name == "orders" { open_here(mut s, at_name(s, name)) } else { open_tab(mut s, at_name(s, name)) }
+            all_here(mut s)
+        }
+        assert tabs_said(s) == "orders customers notes*"
+        // The one on screen goes and the one before it shows, as it was the last.
+        close_tab(mut s, 2)
+        assert tabs_said(s) == "orders customers*"
+        // One that is not on screen goes, and the screen stays.
+        close_tab(mut s, 0)
+        assert tabs_said(s) == "customers*"
+        // The last one stays.
+        close_tab(mut s, 0)
+        assert tabs_said(s) == "customers*"
+        reopen_tab(mut s)
+        all_here(mut s)
+        assert tabs_said(s) == "customers orders*" && s.grid.rows > 0
+        reopen_tab(mut s)
+        all_here(mut s)
+        assert tabs_said(s) == "customers orders notes*" && s.grid.rows == 2
+        close_other_tabs(mut s, 1, true)
+        assert tabs_said(s) == "customers orders*"
+        close_other_tabs(mut s, 0, false)
+        assert tabs_said(s) == "customers*"
+        leave(mut s)
+    }
+}
+
+test "TAB-10 a table that waits is read again after something was written" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = tab_shop(dir)
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "notes"))
+        all_here(mut s)
+        s.selected = 1
+        open_tab(mut s, at_name(s, "customers"))
+        all_here(mut s)
+        make(1, c.target(), ["update notes set body = 'changed' where id = 2"])
+        // Nothing was written here, so the rows from before show at once.
+        show_tab(mut s, 0)
+        assert s.wants_rows == 0 && bloodql.db.cell(s.grid.handle, 1, 1) == .Some("two")
+        show_tab(mut s, 1)
+        // What a query here writes makes them old.
+        s.stale = true
+        show_tab(mut s, 0)
+        all_here(mut s)
+        assert bloodql.db.cell(s.grid.handle, 1, 1) == .Some("changed") && s.selected == 1
+        leave(mut s)
+    }
+}
+
+test "TAB-11 a deleted table loses its tab, and a renamed one keeps it" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = tab_shop(dir)
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "customers"))
+        all_here(mut s)
+        open_tab(mut s, at_name(s, "notes"))
+        all_here(mut s)
+        open_tab(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        // The tab itself says that the table is gone when the list does not know it yet.
+        make(1, c.target(), ["drop table notes", "alter table customers rename to buyers"])
+        tabs_renamed(mut s, "", "customers", "buyers")
+        list_tables(mut s)
+        all_here(mut s)
+        assert tabs_said(s) == "buyers orders*"
+        // The one on screen is deleted, so the other one shows.
+        make(1, c.target(), ["drop table orders"])
+        list_tables(mut s)
+        all_here(mut s)
+        assert tabs_said(s) == "buyers*" && s.grid.rows > 0
+        leave(mut s)
+    }
+}
+
+test "TAB-12 open tables are there again with their connection, and after a start" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = tab_shop(dir)
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        s.filter = "id < 5"
+        s.filtered = "id < 5"
+        load_rows(mut s)
+        all_here(mut s)
+        open_tab(mut s, at_name(s, "customers"))
+        all_here(mut s)
+        let lines = tab_lines(s)
+        assert lines.len() == 2
+        // The same app goes elsewhere and comes back, with the filter.
+        leave(mut s)
+        assert s.tabs.len() == 1 && s.tab == 0
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        assert tabs_said(s) == "orders customers*" && s.grid.rows > 0
+        show_tab(mut s, 0)
+        all_here(mut s)
+        assert s.filtered == "id < 5" && s.grid.rows == 4
+        show_tab(mut s, 1)
+        all_here(mut s)
+        leave(mut s)
+        // Another start knows which tables were open, from the file of tabs. Filters are not written down.
+        assert tabs_text(s) == "tabs\t${std.text.join(lines, "\u{1f}")}\n"
+        let b = State { folder: "" }
+        lines.push("a query of this window")
+        lines.push("\u{1e}broken")
+        read_tabs(mut b, c.id, lines)
+        assert tabs_text(b) == tabs_text(s)
+        enter(mut b, c.clone(), "")
+        all_here(mut b)
+        assert tabs_said(b) == "orders customers*" && b.grid.rows > 0
+        show_tab(mut b, 0)
+        all_here(mut b)
+        assert b.filtered == "" && b.grid.rows > 4
+        // One table is no tabs, so nothing is left to write down.
+        close_tab(mut b, 1)
+        assert tabs_text(b) == ""
+        leave(mut b)
+        assert tabs_text(b) == ""
+    }
+}
+
+test "TAB-13 a linked row opens in a tab of its own" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = State { folder: "" }
+        enter(mut s, tab_shop(dir), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        s.sorts = [("id", false)]
+        load_rows(mut s)
+        all_here(mut s)
+        s.selected = 2
+        s.column = 1
+        follow_cell(mut s, true)
+        all_here(mut s)
+        // The third order is from customer 498.
+        assert tabs_said(s) == "orders customers*" && s.grid.rows == 1 && bloodql.db.cell(s.grid.handle, 0, 0) == .Some("498")
+        assert s.trail.len() == 0
+        show_tab(mut s, 0)
+        assert s.selected == 2 && s.column == 1 && s.wants_rows == 0
+        leave(mut s)
+    }
+}
+
+test "TAB-14 waiting tables let go of their rows once they are many, the oldest first" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = State { folder: "" }
+        enter(mut s, tab_shop(dir), "")
+        all_here(mut s)
+        open_here(mut s, at_name(s, "orders"))
+        all_here(mut s)
+        s.selected = 3
+        for k in 0..12 { open_tab(mut s, at_name(s, if k % 2 == 0 { "notes" } else { "customers" })); all_here(mut s) }
+        assert s.tabs.len() == 13
+        let kept = 0u64
+        for k in 0..s.tabs.len() { if s.tabs[k].grid.handle != 0 { kept += 1 } }
+        assert kept == 10 && s.tabs[0].grid.handle == 0 && s.tabs[1].grid.handle == 0 && s.tabs[2].grid.handle != 0
+        // It reads them again, and somebody is where they were.
+        show_tab(mut s, 0)
+        all_here(mut s)
+        assert s.grid.rows > 3 && s.selected == 3
+        leave(mut s)
+    }
+}

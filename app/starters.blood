@@ -14,6 +14,7 @@ pub fn columns_sql(kind: bloodql.db.Kind) -> str {
         .Sqlite => "select '', m.name, p.name, p.type from sqlite_master m, pragma_table_info(m.name) p where m.type = 'table' and m.name not like 'sqlite_%' and m.name not like '^_cf^_%' escape '^'"
         .MySql => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema = database() order by table_name, ordinal_position"
         .ClickHouse => "select database, table, name, type from system.columns where database = currentDatabase() order by table, position"
+        .DuckDb => "select table_schema, table_name, column_name, case data_type when 'VARCHAR' then 'text' else lower(data_type) end from information_schema.columns where table_catalog = current_database() order by table_schema, table_name, ordinal_position"
         // Some databases tell capitals apart, also in these names.
         .SqlServer => "select s.name, o.name, c.name, coalesce(type_name(c.system_type_id), type_name(c.user_type_id)) from sys.objects o join sys.schemas s on s.schema_id = o.schema_id join sys.columns c on c.object_id = o.object_id where o.type in ('U', 'V') and c.system_type_id <> 189 order by s.name, o.name, c.column_id"
         _ => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema') order by table_schema, table_name, ordinal_position"
@@ -151,15 +152,15 @@ priv fn counted_as(text: str, server: u64) -> str {
 pub fn health(c: bloodql.connection.Connection, server: u64 = 0) -> str {
     if c.is_d1() { return HEALTH_D1.clone() }
     if c.is_convex() { return HEALTH_CONVEX.clone() }
-    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => if bloodql.catalog.maria(server) { std.text.replace(std.text.replace(HEALTH_MYSQL, "performance_schema.global_status", "information_schema.global_status"), UNUSED_MYSQL, UNUSED_MARIA) } else { HEALTH_MYSQL.clone() }, .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), .Trino => HEALTH_TRINO.clone(), _ => if bloodql.catalog.older(server, 90_600) { std.text.replace(HEALTH_POSTGRES, WAITS_POSTGRES, "select a.pid, ${bloodql.server.HOLDERS} as waits_for, a.usename as user, left(a.query, 120) as query from pg_stat_activity a where a.waiting") } else { HEALTH_POSTGRES.clone() } }
+    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .DuckDb => HEALTH_DUCK.clone(), .MySql => if bloodql.catalog.maria(server) { std.text.replace(std.text.replace(HEALTH_MYSQL, "performance_schema.global_status", "information_schema.global_status"), UNUSED_MYSQL, UNUSED_MARIA) } else { HEALTH_MYSQL.clone() }, .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), .Trino => HEALTH_TRINO.clone(), _ => if bloodql.catalog.older(server, 90_600) { std.text.replace(HEALTH_POSTGRES, WAITS_POSTGRES, "select a.pid, ${bloodql.server.HOLDERS} as waits_for, a.usename as user, left(a.query, 120) as query from pg_stat_activity a where a.waiting") } else { HEALTH_POSTGRES.clone() } }
 }
 
 priv const WAITS_POSTGRES: str = "select pid, pg_blocking_pids(pid)::text as waits_for, usename as user, left(query, 120) as query from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0"
 
-/// Nothing for SQLite, which keeps no list of what it ran. Postgres only has one with an extension.
+/// Nothing for SQLite and DuckDB, which keep no list of what they ran. Postgres only has one with an extension.
 pub fn slow(kind: bloodql.db.Kind, counted: bool, server: u64 = 0) -> Option<str> {
     match kind {
-        .Sqlite | .SqlServer => .None
+        .Sqlite | .DuckDb | .SqlServer => .None
         .MySql => .Some(if bloodql.catalog.maria(server) { slow_maria() } else { SLOW_MYSQL.clone() })
         .ClickHouse => .Some(SLOW_CLICKHOUSE.clone())
         .Trino => .Some(SLOW_TRINO.clone())
@@ -436,6 +437,30 @@ bar "Largest tables" width 6 sideways yes {
 }
 table "Without a schema" width 6 {
   sql select name as "table", documents from _convex_tables where not system and component = '' and not planned order by documents desc
+}
+"##
+
+const HEALTH_DUCK: str = r##"number "Size" format bytes {
+  sql select block_size * total_blocks from pragma_database_size() where database_name = current_database()
+}
+number "Empty inside" format bytes {
+  sql select block_size * free_blocks from pragma_database_size() where database_name = current_database()
+}
+number "Tables" {
+  sql select count(*) from duckdb_tables() where database_name = current_database() and not internal
+}
+number "Rows" format compact {
+  sql select coalesce(sum(estimated_size), 0) from duckdb_tables() where database_name = current_database() and not internal
+}
+
+bar "Tables with the most rows" width 12 height 320 sideways yes {
+  sql select table_name as name, estimated_size as rows from duckdb_tables() where database_name = current_database() and not internal order by 2 desc limit 10
+}
+table "What the memory is used for" width 6 height 260 {
+  sql select lower(replace(tag, '_', ' ')) as used_for, memory_usage_bytes as bytes from duckdb_memory() where memory_usage_bytes > 0 order by 2 desc
+}
+table "How it is set up" width 6 height 260 {
+  sql select 'DuckDB' as setting, version() as value union all select 'Memory at most', current_setting('memory_limit') union all select 'Threads', current_setting('threads')::varchar union all select 'Block size', block_size::varchar from pragma_database_size() where database_name = current_database()
 }
 "##
 

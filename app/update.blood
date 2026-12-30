@@ -228,6 +228,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if engine_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if renew_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if sweep_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if door_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
@@ -528,7 +529,10 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
     } else {
         let why = done.failure.message.clone()
         bloodql.db.Engines.free(done.handle)
-        if s.trying is .Some(_) {
+        if bloodql.duckengine.missing(why) {
+            // The page offers the engine, and a new connection goes on where it was once that is here.
+            s.problem = why
+        } else if s.trying is .Some(_) {
             s.trying = .None
             leave(mut s)
             s.link_problem = why
@@ -585,7 +589,7 @@ fn connect(mut s: State, mut next: ui.Cmds<Msg>) needs { bloodql.db.Engines, std
     s.link_problem = ""
     if std.text.contains(s.link, "dashboard.convex.dev") { s.link_problem = "This is the address of the dashboard. Copy the Cloud URL from the settings of the deployment."; return }
     let .Some((c, password)) = bloodql.connection.from_paste(s.link) else {
-        s.link_problem = "Start with postgres://, mysql://, clickhouse://, sqlserver://, trino:// or d1://, paste the Cloud URL of a Convex deployment, or use a file ending in .db or .sqlite"
+        s.link_problem = "Start with postgres://, mysql://, clickhouse://, sqlserver://, trino:// or d1://, paste the Cloud URL of a Convex deployment, or use a file ending in .db, .sqlite or .duckdb"
         return
     }
     // A service opens with a key, so what is missing is asked for in the form, with the rest filled in.
@@ -611,7 +615,7 @@ fn by_itself(msg: Msg) -> bool {
     match msg {
         .Woke | .Tick | .Beat | .WaitStep | .RowsSlow(_) | .SaveSlow(_) | .FateAsk(_) | .ComeBack | .UndoneOver(_) | .JobOver(_) | .JobStep => true
         .LockTick | .BoardTime | .ServerTime | .MapStep | .Changed | .PayOwed | .Sized { .. } | .VimSave(_) | .VimLate(_) => true
-        .Vigil(.Look) | .Pulse(.Look) | .Pulse(.Dim) | .Renew(.Look(false)) | .Talk(.Step) => true
+        .Vigil(.Look) | .Pulse(.Look) | .Pulse(.Dim) | .Renew(.Look(false)) | .Engine(.Step) | .Talk(.Step) => true
         _ => false
     }
 }
@@ -726,6 +730,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
     match move msg {
         .Talk(what) => asker_do(mut s, move what, mut c)
         .Renew(does) => renew_do(mut s, does, mut c)
+        .Engine(does) => engine_do(mut s, does)
         .Hunt(what) => hunt_do(mut s, move what, mut c)
         .InList => in_list(mut s, mut c)
         .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
@@ -1920,6 +1925,7 @@ fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     // What a new version says goes away by itself, like everything that is said later.
     if s.undone is .Some(u) { if u.number == s.greeting { sh.every("$n greeting", std.time.millis(8_000), .UndoneOver(u.number)) } }
     if s.main && renews(s) { sh.every("$n renew ${s.renew.looks}", std.time.millis(renew_rest(s)), .Renew(.Look(false))) }
+    if s.engine.session != 0 { sh.every("$n engine", std.time.millis(120), .Engine(.Step)) }
     if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("$n jobs", std.time.millis(120), .JobStep) }
     // These end with the wait itself, so nothing is drawn for one that was short.
     if s.wants_rows != 0 && s.wants_rows != s.slow_for { sh.every("$n slow ${s.wants_rows}", std.time.millis(SLOW_AFTER), .RowsSlow(s.wants_rows)) }
@@ -1936,6 +1942,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--version" { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("BloodQL ${bloodql.news.VERSION}\n").view_of())).ok(); return 0 }
     let early = provide { bloodql.db.Engines } { bloodql.news.is_early(bloodql.db.program(), std.os.macos()) }
+    provide { bloodql.db.Engines } { bloodql.db.Engines.duck_home(bloodql.duckengine.home(bloodql.store.folder(early))) }
+    // For a computer without a screen. Everybody else has a button for it.
+    if args.len() == 2 && args[0] == "get" && args[1] == "duckdb" {
+        let (good, said) = provide { bloodql.db.Engines } { bloodql.duckengine.fetch(bloodql.duckengine.source(bloodql.store.folder(early))) }
+        std.sys.Stdio.eprintln(said)
+        return if good { 0 } else { 1 }
+    }
     if args.len() > 1 && args[0] == "mcp" && args[1] == "--http" { return provide { bloodql.db.Engines } { bloodql.agents.listen(bloodql.store.folder(early), args) } }
     if args.len() > 0 && args[0] == "mcp" {
         provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.agents.serve(bloodql.store.folder(early), bloodql.store.downloads(bloodql.store.folder(early)), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
@@ -1981,6 +1994,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     }
     let state = State { folder: bloodql.store.folder(early), home: bloodql.store.home(), agent_homes: bloodql.setup.own(), auto, round, early, other_folder: bloodql.store.beside(early) }
     state.saves = bloodql.store.downloads(state.folder)
+    state.engine.from = bloodql.duckengine.source(state.folder)
     state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
     state.prefs = bloodql.settings.load(state.folder)
     // The copy for early versions takes them, unless somebody has said otherwise.

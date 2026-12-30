@@ -1,5 +1,6 @@
 // Runs pg_dump, pg_restore and mysqldump with the connection a session already has. Nothing secret stands in a
 // command line, where every program on the computer could read it.
+#include "duck.h"
 #include "backup.h"
 #include "bak.h"
 #include "cross.h"
@@ -367,6 +368,7 @@ static void save(Session *s, Reach *to, const Statement *st, Result *r) {
     unlink(part);
     bool good = false;
     if (s->engine == &sqlite_engine) good = lite_save(s, r, part);
+    else if (s->engine == &duck_engine) good = duck_save(s->conn, part, r);
     else {
         // Nobody else may read what was in the database.
         int fd = open(part, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
@@ -466,7 +468,7 @@ static bool make_file(const char *path, Result *r) {
 static void restore(Session *s, Reach *to, Request *q, Result *r) {
     const Statement *st = &q->list[0];
     const char *database = value(st, 2);
-    bool lite = s->engine == &sqlite_engine, pg = s->engine == &pg_engine, new = !strcmp(value(st, 3), "new"), archive = st->params > 5, sql = q->statements > 1;
+    bool duck = s->engine == &duck_engine, lite = duck || s->engine == &sqlite_engine, pg = s->engine == &pg_engine, new = !strcmp(value(st, 3), "new"), archive = st->params > 5, sql = q->statements > 1;
     if (!lite && !sql) { result_fail(r, BQL_ERROR, "There is nothing to run."); return; }
     Tool *all = NULL, best = { 0 };
     uint32_t n = 0;
@@ -521,7 +523,17 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
         // What was there before stays beside it, as this is the one restore that cannot be taken back.
         char *kept = NULL;
         bool far = *s->ssh != 0;
-        if (!new && far) {
+        if (duck && new) {
+            // What was made above only kept the name free.
+            Duck *d = s->conn;
+            char *none = duck_replace(d, value(st, 0), r);
+            good = none != NULL;
+            if (none) unlink(none);
+            free(none);
+        } else if (duck) {
+            kept = duck_replace(s->conn, value(st, 0), r);
+            good = kept != NULL;
+        } else if (!new && far) {
             kept = lite_keep(s, s->conn, s->target, r);
             good = kept != NULL;
         } else if (!new) {
@@ -531,8 +543,8 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
             for (int i = 2; access(kept, F_OK) == 0 && i < 1000; i++) sprintf(kept, "%s.before%d", s->target, i);
             good = lite_save(s, r, kept);
         }
-        good = good && lite_back(s, r, value(st, 0));
-        if (kept && !good) { if (far) lite_unmake(s, kept); else unlink(kept); }
+        good = good && (duck || lite_back(s, r, value(st, 0)));
+        if (kept && !good && !duck) { if (far) lite_unmake(s, kept); else unlink(kept); }
         if (kept && good) { free(r->command); r->command = kept; } else free(kept);
     }
     if (!good && made) {
@@ -683,6 +695,12 @@ static void look(Session *s, Reach *to, const Statement *st, Result *r) {
     result_columns(r, 8);
     static const char *const names[] = { "kind", "database", "version", "tables", "made", "ends", "chooses", "strangers" };
     for (int i = 0; i < 8; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text("text"); }
+    if (bql_duck_is((const uint8_t *)path, strlen(path))) {
+        text(r, "duckdb");
+        for (int i = 1; i < 8; i++) text(r, "");
+        r->rows = 1;
+        return;
+    }
     struct stat is;
     char inside[1200];
     snprintf(inside, sizeof inside, "%s/toc.dat", path);
@@ -781,7 +799,7 @@ void backup_run(Session *s, Request *q, Result *r) {
     if (s->engine == &sqlserver_engine) { bak_run(s, q, r); return; }
     if (s->engine == &pg_engine) pg_reach(s, &to);
     else if (s->engine == &mysql_engine) mysql_reach(s, &to);
-    else if (s->engine != &sqlite_engine) { result_fail(r, BQL_ERROR, "There are no backups of this."); return; }
+    else if (s->engine != &sqlite_engine && s->engine != &duck_engine) { result_fail(r, BQL_ERROR, "There are no backups of this."); return; }
     if (to.locked && (!strcmp(st->sql, "save") || !strcmp(st->sql, "restore"))) result_fail(r, BQL_ERROR, "mysqldump and mariadb-dump cannot open a client key with a passphrase. Use a key without one for backups.");
     else if (!strcmp(st->sql, "find")) find(&to, st, r);
     else if (!strcmp(st->sql, "look")) look(s, &to, st, r);

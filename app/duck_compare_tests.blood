@@ -1,0 +1,103 @@
+/// Comparing and copying whole schemas of DuckDB, against the real engine.
+namespace bloodql
+
+priv fn duck_side_of(session: u64, schema: str) -> bloodql.compare.Side needs { bloodql.db.Engines, std.sys.Clock } {
+    let side = bloodql.compare.Side { schema: schema.clone() }
+    assert bloodql.db.run(session, 1, .Read, 0, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.DuckDb))])
+    let list = bloodql.db.wait_for(session, 1, 20_000)
+    let has = bloodql.catalog.contents(list.handle, list.rows)
+    bloodql.db.Engines.free(list.handle)
+    for o in has.objects {
+        if o.schema != schema || !bloodql.compare.counts(.DuckDb, o) { continue }
+        assert bloodql.db.run(session, 1, .Read, 0, [bloodql.catalog.inside_statement(.DuckDb, o, .Own)])
+        let got = bloodql.db.wait_for(session, 1, 20_000)
+        let facts = bloodql.catalog.facts(got.handle, got.rows)
+        bloodql.db.Engines.free(got.handle)
+        if bloodql.catalog.script_statement(.DuckDb, o) is .Some(more) {
+            assert bloodql.db.run(session, 1, .Read, 0, [more.clone()])
+            let said = bloodql.db.wait_for(session, 1, 20_000)
+            bloodql.catalog.add_script(mut facts, said)
+            bloodql.db.Engines.free(said.handle)
+        }
+        side.things.push(bloodql.compare.Thing.of(.DuckDb, o, facts))
+    }
+    side
+}
+
+priv fn duck_ran(session: u64, mode: bloodql.db.Mode, work: [bloodql.db.Statement]) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    if !bloodql.db.run(session, 1, mode, 0, work) { return "busy" }
+    let done = bloodql.db.wait_for(session, 1, 20_000)
+    bloodql.db.Engines.free(done.handle)
+    if done.status == .Error { "failed ${done.failure.message}" } else { "" }
+}
+
+priv fn duck_told(found: bloodql.compare.Found) -> str {
+    let out = ""
+    for d in found.list { out.push("${match d.state { .Added => "+", .Gone => "-", .Changed => "~" }} ${d.kind} ${d.name} ${std.text.join(d.lines, "; ")}${if d.by_hand.len() > 0 { " BY HAND ${std.text.join(d.by_hand, "; ")}" } else { "" }}\n") }
+    out
+}
+
+const DUCK_MODEL: str = r#"create type mood as enum ('good', 'bad', 'so so'); create type size as struct(w integer, h integer); create sequence tickets start 500; select nextval('tickets');
+create macro twice(a) as a * 2; create macro few(a) as table select a as q union all select 2;
+create table makers (id integer primary key default nextval('tickets'), name varchar not null unique, feels mood default 'good');
+create table boxes (id bigint primary key, maker integer references makers(id), n integer check (n > 0), double integer generated always as (n * 2), t integer default (twice(4)), wide size, tags varchar[], extra varchar);
+create table parts (box bigint references boxes(id), nr integer, "a ""b""" text, primary key (box, nr));
+create table plain (a integer, b date default current_date);
+create index by_n on boxes (n, maker); create unique index "odd (name" on plain ((a + 1));
+create view big as select twice(b.n) as x, m.name from boxes b join makers m on m.id = b.maker where b.n > 5;
+comment on table boxes is 'What it''s in'; comment on column boxes.n is 'How many';"#
+
+const DUCK_OTHER: str = r#"create type mood as enum ('good', 'bad'); create macro twice(a) as a + a; create sequence spare;
+create table makers (id integer primary key, name varchar not null, feels mood);
+create table boxes (id bigint primary key, maker integer references makers(id), n integer, extra integer);
+create table parts (box bigint references boxes(id), nr integer, "a ""b""" text, primary key (box, nr));
+create table plain (a integer);
+create table old (box bigint references boxes(id));
+create index by_n on boxes (n); create index by_nr on parts (nr);
+create view big as select 1 as x; create view gone as select * from old;
+insert into makers values (1, 'Ana', 'bad'), (2, 'Bo', null); insert into boxes values (10, 1, 7, 70), (11, 2, 1, null); insert into parts values (10, 1, 'x'), (11, 1, null); insert into plain values (1), (2); insert into old values (10);"#
+
+@tag("lab")
+test "DUCK-16 one DuckDB schema is made to match another one and keeps its rows" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let wrong = ""
+        let (_, a) = duck_place("model")
+        let (_, b) = duck_place("other")
+        for (s, sql) in [(a, DUCK_MODEL), (b, DUCK_OTHER)] {
+            let work: Vec<bloodql.db.Statement> = []
+            for one in bloodql.editor.statements(sql, .DuckDb) { work.push(bloodql.db.Statement.of(sql[one.from..one.to].clone())) }
+            let got = duck_ran(s, .Whole, work)
+            if got != "" { wrong.push("made $got\n") }
+        }
+        let model = duck_side_of(a, "main")
+        for t in model.things { if t.script == "" { wrong.push("${t.object.kind} ${t.object.name} has no script\n") } }
+        let found = bloodql.compare.between(.DuckDb, duck_side_of(b, "main"), model)
+        if wrong != "" { std.os.print("${duck_told(found)}\n")?; for w in found.work { std.os.print("  ${w.sql}\n")? } }
+        let got = duck_ran(b, found.mode, found.work)
+        if got != "" { wrong.push("change $got\n") }
+        let left = duck_told(bloodql.compare.between(.DuckDb, duck_side_of(b, "main"), model))
+        if left != "" { wrong.push("still differs\n$left") }
+        let rows = duck_ask(b, "select (select string_agg(id || name || coalesce(feels::varchar, '-'), ',' order by id) from makers), (select string_agg(id || ' ' || maker || ' ' || n || ' ' || double || ' ' || coalesce(extra, '-'), ',' order by id) from boxes), (select count(*) from parts), (select count(*) from plain), (select string_agg(name, ',') from big)")
+        if rows != "1 ; 1Anabad,2Bo- 10 1 7 14 70,11 2 1 2 - 2 2 Ana" { wrong.push("rows $rows\n") }
+        // The same in another schema, made from the scripts alone, has nothing that differs either, and everything in it finds what it needs.
+        for there in ["shelf", "a b"] {
+            let made = duck_ran(a, .Plain, [bloodql.db.Statement.of("create schema ${bloodql.catalog.quoted(there)}")])
+            let place = if there == "a b" { "a b" } else { there.clone() }
+            let work = bloodql.compare.between(.DuckDb, duck_side_of(a, place), model)
+            let ran = duck_ran(a, work.mode, work.work)
+            if made != "" || ran != "" { wrong.push("$there $made$ran\n"); for w in work.work { wrong.push("  ${w.sql}\n") }; continue }
+            let still = duck_told(bloodql.compare.between(.DuckDb, duck_side_of(a, place), model))
+            if still != "" { wrong.push("$there differs $still") }
+            let back = duck_told(bloodql.compare.between(.DuckDb, model, duck_side_of(a, place)))
+            if back != "" { wrong.push("$there the other way $back") }
+            let q = bloodql.catalog.quoted(there)
+            let used = duck_ran(a, .Whole, [bloodql.db.Statement.of("insert into $q.makers (name) values ('Cy')"), bloodql.db.Statement.of("insert into $q.boxes (id, maker, n) select 1, id, 9 from $q.makers")])
+            let seen = duck_ask(a, "select x, name, (select t from $q.boxes), (select count(*) from main.makers) from $q.big")
+            if used != "" || seen != "1 ; 18 Cy 8 0" { wrong.push("$there use $used$seen\n") }
+        }
+        bloodql.db.Engines.close(a)
+        bloodql.db.Engines.close(b)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

@@ -30,9 +30,9 @@ const DUCK_OBJECTS: str = r#", everything(own, space, rank, section, form, kind,
     union all
     select false, '~', 7, 'Attached', '', 'attached database', database_name, type, null, '' from duckdb_databases() where not internal and database_name <> current_database()
     union all
-    select false, '~', 8, 'Extensions', '', 'extension', extension_name, if(loaded, 'loaded', ''), null, '' from duckdb_extensions() where installed or loaded
+    select false, '~', 8, 'Extensions', '', 'extension', extension_name, if(loaded, 'loaded', ''), null, '' from duckdb_extensions() where current_setting('enable_external_access') and (installed or loaded)
     union all
-    select false, '~', 9, 'Secrets', '', 'secret', name, type, null, '' from duckdb_secrets()
+    select false, '~', 9, 'Secrets', '', 'secret', name, type, null, '' from duckdb_secrets() where current_setting('enable_external_access')
 )
 select if(rank >= 7, '', space), section, form, kind, name, detail, rows, id from everything
 order by rank >= 7, not own, space <> 'main', space, rank, lower(name)
@@ -126,16 +126,16 @@ select section, name, kind, detail, value, note from (
     union all
     select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_databases() d cross join lateral (values (1, 'Kind', d.type), (2, 'File', d.path), (3, 'Read only', if(d.readonly, 'yes', 'no')), (4, 'Encrypted', if(d.encrypted, 'yes', 'no'))) x(spot, name, value) where d.database_name = $2 and $3 = 'attached database' and x.value is not null
     union all
-    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_extensions() e cross join lateral (values (1, 'What it does', e.description), (2, 'Version', e.extension_version), (3, 'Loaded', if(e.loaded, 'yes', 'no')), (4, 'File', e.install_path), (5, 'From', e.installed_from)) x(spot, name, value) where e.extension_name = $2 and $3 = 'extension' and x.value <> ''
+    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_extensions() e cross join lateral (values (1, 'What it does', e.description), (2, 'Version', e.extension_version), (3, 'Loaded', if(e.loaded, 'yes', 'no')), (4, 'File', e.install_path), (5, 'From', e.installed_from)) x(spot, name, value) where current_setting('enable_external_access') and e.extension_name = $2 and $3 = 'extension' and x.value <> ''
     union all
-    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_secrets() e cross join lateral (values (1, 'Kind', e.type), (2, 'Provider', e.provider), (3, 'Used for', array_to_string(e.scope, ', ')), (4, 'Kept', if(e.persistent, 'on this computer', 'until the file is closed'))) x(spot, name, value) where e.name = $2 and $3 = 'secret' and x.value <> ''
+    select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_secrets() e cross join lateral (values (1, 'Kind', e.type), (2, 'Provider', e.provider), (3, 'Used for', array_to_string(e.scope, ', ')), (4, 'Kept', if(e.persistent, 'on this computer', 'until the file is closed'))) x(spot, name, value) where current_setting('enable_external_access') and e.name = $2 and $3 = 'secret' and x.value <> ''
     union all
     select 7, 0, 'Definition', '', '', '', case
         when $3 in ('table', 'view') then (select string_agg(rtrim(sql, ';') || ';', chr(10) || chr(10) order by spot, name) from (select 0 as spot, '' as name, sql from rel union all select 1, index_name, sql from ix union all select 2, trigger_name, sql from trg))
             || coalesce((select chr(10) || chr(10) || string_agg(line, chr(10) order by spot) from (
                 select 0 as spot, 'comment on ' || kind || ' ' || $4 || ' is ''' || replace(comment, '''', '''''') || ''';' as line from rel where comment is not null
                 union all select c.column_index, 'comment on column ' || $4 || '."' || replace(c.column_name, '"', '""') || '" is ''' || replace(c.comment, '''', '''''') || ''';' from duckdb_columns() c join t on c.database_name = base and c.schema_oid = id where c.table_name = $2 and $3 = 'table' and c.comment is not null)), '')
-        when $3 = 'sequence' then (select sql from seq)
+        when $3 = 'sequence' then (select regexp_replace(sql, '^CREATE SEQUENCE .* INCREMENT BY ', 'CREATE SEQUENCE ' || replace($4, '\', '\\') || ' INCREMENT BY ') from seq)
         when $3 in ('macro', 'table macro') then (select 'create macro ' || $4 || string_agg('(' || array_to_string(parameters, ', ') || ') as ' || if($3 = 'macro', '', 'table ') || macro_definition, ', ' order by len(parameters)) || ';' from mac)
         when $3 = 'enum' then (select 'create type ' || $4 || ' as enum (' || array_to_string(['''' || replace(l, '''', '''''') || '''' for l in labels], ', ') || ');' from typ)
         else '' end, null
@@ -187,10 +187,13 @@ pub fn easy_space(kind: bloodql.db.Kind, schema: str) -> str {
 
 priv fn duck_values(o: Object) -> Vec<Option<str>> { [.Some(o.schema.clone()), .Some(o.name.clone())] }
 
+/// The way DuckDB writes a name in its own scripts, without the usual schema.
+priv fn duck_called(o: Object) -> str { "${if o.schema == "" || o.schema == "main" { "" } else { "${easy_space(.DuckDb, o.schema)}." }}${easy_name(.DuckDb, o.name)}" }
+
 priv fn duck_inside(o: Object) -> bloodql.db.Statement {
     let values = duck_values(o)
     values.push(.Some(o.kind.clone()))
-    values.push(.Some("${if o.schema == "" { "" } else { "${easy_space(.DuckDb, o.schema)}." }}${easy_name(.DuckDb, o.name)}"))
+    values.push(.Some(duck_called(o)))
     // What belongs to no schema still needs one row to start from.
     if o.schema == "" { values[0] = .Some("main") }
     bloodql.db.Statement { sql: "$DUCK_SPACE$DUCK_INSIDE", values: move values }
@@ -199,7 +202,7 @@ priv fn duck_inside(o: Object) -> bloodql.db.Statement {
 /// A type of its own says what it is made of only when it is asked for one of its values.
 priv fn duck_more(o: Object) -> Option<bloodql.db.Statement> {
     if o.kind != "type" { return .None }
-    .Some(bloodql.db.Statement.of("select 'Definition', '', '', '', 'create type ${std.text.replace("${easy_space(.DuckDb, o.schema)}.${easy_name(.DuckDb, o.name)}", "'", "''")} as ' || typeof(cast(null as ${o.path(.DuckDb)})) || ';', null"))
+    .Some(bloodql.db.Statement.of("select 'create type ${std.text.replace(duck_called(o), "'", "''")} as ' || typeof(cast(null as ${o.path(.DuckDb)})) as \"Create Type\""))
 }
 
 /// DuckDB writes types in capitals. Names of fields and the values of an enum keep theirs.

@@ -1,4 +1,4 @@
-"""Copies a whole shop between all four databases through the program itself, and compares what arrived."""
+"""Copies a whole shop between all these databases through the program itself, and compares what arrived."""
 import concurrent.futures
 import os
 import re
@@ -8,11 +8,13 @@ import sys
 import tempfile
 
 import arriving
+import duck
 import files
 import lab
 
 A, B = "several_a", "several_b"
-KINDS = ("postgres", "mysql", "sqlite", "clickhouse")
+KINDS = ("postgres", "mysql", "sqlite", "clickhouse", "duckdb")
+FILES = {"sqlite": "db", "duckdb": "duckdb"}
 TABLES = ("lines", "orders", "staff", "customers", "empty one", "days")
 
 SHOP = {
@@ -67,6 +69,26 @@ with recursive c(i) as (select 1 union all select i + 1 from c where i < 30) ins
 with recursive c(i) as (select 1 union all select i + 1 from c where i < 5000) insert into orders (shop, nr, customer, total) select i % 3, i, i % 400 + 1, i / 4.0 from c;
 with recursive c(i) as (select 1 union all select i + 1 from c where i < 12000) insert into lines (id, shop, nr, article) select i, (i % 5000 + 1) % 3, i % 5000 + 1, 'it''s ' || i from c;
 with recursive c(i) as (select 1 union all select i + 1 from c where i < 20) insert into days select date('2026-01-01', '+' || i || ' day'), i from c;
+''',
+    "duckdb": r'''
+create type mood as enum ('good', 'bad');
+create sequence people; create sequence tickets start 500;
+create macro twice(n) as n * 2;
+create table customers (id bigint primary key default nextval('people'), email varchar not null unique, feels mood default 'good', extra json, tags varchar[]);
+create table staff (id integer primary key, name varchar not null, boss integer);
+create table orders (shop integer, nr integer, customer bigint not null references customers(id), total decimal(12,2) check (total >= 0), doubled decimal(14,2) generated always as (total * 2), placed timestamptz not null default now(), ticket integer default nextval('tickets'), primary key (shop, nr));
+create table lines (id bigint primary key, shop integer, nr integer, article varchar, amount integer default (twice(1)), foreign key (shop, nr) references orders (shop, nr));
+create table "empty one" ("the key" integer primary key, "a ""b""" varchar);
+create table days (day date, n integer);
+create index by_day on orders (placed, shop); create index low on lines ((lower(article)));
+create view big_orders as select * from orders where total > 500;
+create view bigger_orders as select * from big_orders where total > 900;
+comment on table orders is 'What was sold';
+insert into customers (email, extra, tags) select 'p' || i || '@x.io', '{"a": 1}', ['x','y'] from range(1, 401) t(i);
+insert into staff select i, 'S' || i, nullif(i // 3, 0) from range(1, 31) t(i);
+insert into orders (shop, nr, customer, total) select i % 3, i, i % 400 + 1, i / 4.0 from range(1, 5001) t(i);
+insert into lines (id, shop, nr, article) select i, (i % 5000 + 1) % 3, i % 5000 + 1, 'it''s ' || i from range(1, 12001) t(i);
+insert into days select date '2026-01-01' + i::integer, i from range(1, 21) t(i);
 ''',
     "clickhouse": r'''
 create table customers (id Int64, email String, feels LowCardinality(String), extra String, tags Array(String)) engine = MergeTree order by id;
@@ -123,7 +145,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = arriving.settle(home)
         person = arriving.Person(f"{home}/config")
-        names = [f"{k} {one}" for k in KINDS for one in ("from", *(f"to{i}" for i in range(4)))]
+        names = [f"{k} {one}" for k in KINDS for one in ("from", *(f"to{i}" for i in range(len(KINDS))))]
 
         def place(name):
             """Every copy has a database of its own, so all of them can run at once."""
@@ -131,6 +153,8 @@ def main():
 
         def tell(name, sql):
             kind = name.split()[0]
+            if kind == "duckdb":
+                return "\n".join("|".join("" if c is None else c for c in r) for r in duck.ask(f"{home}/{place(name)}.duckdb", sql))
             if kind != "sqlite":
                 return server(kind, sql, place(name))
             lite = sqlite3.connect(f"{home}/{place(name)}.db", timeout=20)
@@ -144,9 +168,12 @@ def main():
 
         def remake(name, gone=False):
             kind = name.split()[0]
-            if kind == "sqlite":
+            if kind in FILES:
                 # The program opens files that are there, and an empty one is a database without tables.
-                open(f"{home}/{place(name)}.db", "w").close()
+                open(f"{home}/{place(name)}.{FILES[kind]}", "w").close()
+                if kind == "duckdb":
+                    os.remove(f"{home}/{place(name)}.duckdb")
+                    tell(name, "checkpoint")
                 return
             base = {"postgres": "postgres", "mysql": "", "clickhouse": ""}[kind]
             server(kind, f"drop database if exists {place(name)}{' with (force)' if kind == 'postgres' else ''}", base)
@@ -156,9 +183,9 @@ def main():
         with open(f"{home}/config/connections.toml", "w") as f:
             for name in names:
                 kind = name.split()[0]
-                port, user = {"postgres": (lab.PG_PORT, "postgres"), "mysql": (lab.MY_PORT, "root"), "clickhouse": (56426, "default"), "sqlite": (0, "")}[kind]
+                port, user = {"postgres": (lab.PG_PORT, "postgres"), "mysql": (lab.MY_PORT, "root"), "clickhouse": (56426, "default"), "sqlite": (0, ""), "duckdb": (0, "")}[kind]
                 f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\n')
-                f.write(f'file = "{home}/{place(name)}.db"\n\n' if kind == "sqlite" else f'host = "127.0.0.1"\nport = "{port}"\ndatabase = "{place(name)}"\nuser = "{user}"\nencryption = "off"\n\n')
+                f.write(f'file = "{home}/{place(name)}.{FILES[kind]}"\n\n' if kind in FILES else f'host = "127.0.0.1"\nport = "{port}"\ndatabase = "{place(name)}"\nuser = "{user}"\nencryption = "off"\n\n')
 
         def quoted(kind, name):
             return f"`{name}`" if kind in ("mysql", "clickhouse") else f'"{name}"'
@@ -169,8 +196,10 @@ def main():
 
         ASK = {
             "links": {"postgres": "select count(*) from pg_constraint where contype = 'f'", "mysql": "select count(*) from information_schema.referential_constraints where constraint_schema = database()",
+                      "duckdb": "select count(*) from duckdb_constraints() where constraint_type = 'FOREIGN KEY'",
                       "sqlite": "select count(distinct m.name || f.id) from sqlite_schema m join pragma_foreign_key_list(m.name) f where m.type = 'table'"},
             "indexes": {"postgres": "select string_agg(indexname, ',' order by indexname) from pg_indexes where schemaname = 'public'", "mysql": "select group_concat(distinct concat(table_name, '.', index_name) order by 1) from information_schema.statistics where table_schema = database()",
+                        "duckdb": "select string_agg(index_name, ',' order by index_name) from duckdb_indexes()",
                         "sqlite": "select group_concat(name, ',') from (select name from sqlite_schema where type = 'index' order by name)"},
         }
 
@@ -191,7 +220,8 @@ def main():
                 wrong[f"{title} total"] = total
             if b in ASK["links"] and a in ASK["links"]:
                 links = [int(tell(n, ASK["links"][n.split()[0]])) for n in (source, target)]
-                if links != [3, 3]:
+                # DuckDB takes no link of a table to itself while its rows come in, and the shop there has none.
+                if links != [2 if a == "duckdb" else 3, 2 if "duckdb" in (a, b) else 3]:
                     wrong[f"{title} links"] = links
                 found = tell(target, ASK["indexes"][b])
                 if "by_day" not in found:
@@ -202,9 +232,10 @@ def main():
                 if a in ASK["indexes"] and tell(source, ASK["indexes"][a]) != tell(target, ASK["indexes"][a]):
                     wrong[f"{title} all indexes"] = (tell(source, ASK["indexes"][a]), tell(target, ASK["indexes"][a]))
             # A new row gets a number of its own, and a link holds.
-            if a == b and a in ("postgres", "mysql"):
+            if a == b and a in ("postgres", "mysql", "duckdb"):
                 tell(target, "insert into customers (email) values ('new@x.io')")
-                tell(target, "delete from customers where id = 5")
+                if a != "duckdb":
+                    tell(target, "delete from customers where id = 5")
             if title == "postgres to postgres":
                 # A serial column goes on counting and still owns its counter, and one that nobody owns stands where it stood.
                 tell(target, "insert into staff (name) values ('new')")
@@ -216,15 +247,20 @@ def main():
                     wrong[f"{title} cascade"] = "not"
             return wrong
 
+        # `duckdb` as the first word on the line only tries the pairs that have to do with it.
+        only = sys.argv[1] if len(sys.argv) > 1 else ""
+
         try:
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
                 list(pool.map(lambda k: [remake(n) for n in names if n.startswith(k)], KINDS))
                 list(pool.map(lambda k: tell(f"{k} from", SHOP[k]), KINDS))
-                pairs = [(a, b, KINDS.index(a)) for a in KINDS for b in KINDS]
+                pairs = [(a, b, KINDS.index(a)) for a in KINDS for b in KINDS if not only or only in (a, b)]
                 wrong = {k: v for one in pool.map(lambda p: copy(*p), pairs) for k, v in one.items()}
             for title, about in wrong.items():
                 print("     ", title, str(about)[:900])
             files.check("MOVE-03", "A whole shop goes from every database into every other one, with its links and indexes", not wrong, list(wrong))
+            if only:
+                return 1 if files.failed else 0
             # Again into the same place, where everything is there already.
             agent, wrong = files.Agent(env), {}
             before = counts("postgres to0")

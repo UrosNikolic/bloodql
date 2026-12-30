@@ -20,6 +20,11 @@ pub fn indexes_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.State
             sql: "select t.name, i.name, i.is_unique, case when i.type in (1, 2) and i.has_filter = 0 and c.is_computed = 0 and k.is_descending_key = 0 and not exists (select 1 from sys.index_columns j where j.object_id = i.object_id and j.index_id = i.index_id and j.is_included_column = 1) then c.name end from sys.tables t join sys.schemas s on s.schema_id = t.schema_id join sys.indexes i on i.object_id = t.object_id left join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id and k.key_ordinal > 0 left join sys.columns c on c.object_id = k.object_id and c.column_id = k.column_id where s.name = @p1 and i.index_id > 0 and i.is_primary_key = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 order by t.name, i.name, k.key_ordinal"
             values: [.Some(schema.clone())]
         }
+        // Rules for one of a kind are no indexes there, and are told like one all the same.
+        .DuckDb => bloodql.db.Statement {
+            sql: "${bloodql.catalog.DUCK_SPACE}, one(tab, name, names) as (select i.table_name, i.index_name, regexp_extract_all(regexp_extract(i.sql, '\\((.*)\\)', 1), '\"(?:[^\"]|\"\")*\"|[^,]+') from duckdb_indexes() i join space on id = i.schema_oid and base = i.database_name where path = $$1 and i.is_unique union all select c.table_name, c.table_name || '_' || array_to_string(c.constraint_column_names, '_') || '_key', ['\"' || replace(x, '\"', '\"\"') || '\"' for x in c.constraint_column_names] from duckdb_constraints() c join space on id = c.schema_oid and base = c.database_name where path = $$1 and c.constraint_type = 'UNIQUE'), every as (select tab, name, true as single, names from one union all select i.table_name, i.index_name, false, regexp_extract_all(regexp_extract(i.sql, '\\((.*)\\)', 1), '\"(?:[^\"]|\"\")*\"|[^,]+') from duckdb_indexes() i join space on id = i.schema_oid and base = i.database_name where path = $$1 and not i.is_unique) select tab, name, single, case when starts_with(trim(n), '\"') then replace(trim(trim(n), '\"'), '\"\"', '\"') when regexp_full_match(trim(n), '[A-Za-z_][A-Za-z0-9_]*') then trim(n) end from every, unnest(names) with ordinality u(n, at_) order by tab, name, at_"
+            values: [.Some(schema.clone())]
+        }
         _ => bloodql.db.Statement {
             sql: "select c.relname, i.relname, x.indisunique, case when x.indpred is null and am.amname = 'btree' then a.attname end from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am am on am.oid = i.relam join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) left join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number and k.number > 0 where n.nspname = $$1 and not x.indisprimary and x.indisvalid and k.at <= {{11 x.indnkeyatts {{else}} x.indnatts}} order by c.relname, i.relname, k.at"
             values: [.Some(schema.clone())]
@@ -40,6 +45,10 @@ pub fn links_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.Stateme
         .ClickHouse | .Trino => bloodql.db.Statement.of("select '', '', '', '', '', '', '' where 1 = 0")
         .SqlServer => bloodql.db.Statement {
             sql: "select t.name, f.name, c.name, fs.name, ft.name, fc.name, lower(replace(f.delete_referential_action_desc, '_', ' ')) from sys.foreign_keys f join sys.foreign_key_columns k on k.constraint_object_id = f.object_id join sys.tables t on t.object_id = k.parent_object_id join sys.schemas s on s.schema_id = t.schema_id join sys.columns c on c.object_id = k.parent_object_id and c.column_id = k.parent_column_id join sys.tables ft on ft.object_id = k.referenced_object_id join sys.schemas fs on fs.schema_id = ft.schema_id join sys.columns fc on fc.object_id = k.referenced_object_id and fc.column_id = k.referenced_column_id where s.name = @p1 and f.is_disabled = 0 order by t.name, f.name, k.constraint_column_id"
+            values: [.Some(schema.clone())]
+        }
+        .DuckDb => bloodql.db.Statement {
+            sql: "${bloodql.catalog.DUCK_SPACE} select c.table_name, coalesce(c.constraint_name, c.constraint_index::varchar), c.constraint_column_names[i], path, c.referenced_table, c.referenced_column_names[i], 'no action' from duckdb_constraints() c join space on id = c.schema_oid and base = c.database_name, unnest(range(1, len(c.constraint_column_names) + 1)) u(i) where path = $$1 and c.constraint_type = 'FOREIGN KEY' order by 1, c.constraint_index, i"
             values: [.Some(schema.clone())]
         }
         _ => bloodql.db.Statement {
@@ -136,7 +145,7 @@ pub fn after(to: bloodql.db.Kind, schema: str, tables: [str], indexes: [Index], 
         let table = bloodql.intake.path(to, bloodql.intake.Table { schema: if to == .Sqlite { "" } else { schema.clone() }, name: i.table.clone() })
         out.push(Step { about: "the index $name", sql: "create ${if i.unique { "unique " } else { "" }}index ${bloodql.catalog.name_in(to, name)} on $table (${std.text.join(columns, ", ")})", tables: [i.table.clone()] })
     }
-    if to == .Sqlite { return out }
+    if to == .Sqlite || to == .DuckDb { return out }
     for l in links {
         if !std.Vec.contains(chosen, l.table) || !std.Vec.contains(chosen, l.target) { continue }
         let table = bloodql.intake.path(to, bloodql.intake.Table { schema: schema.clone(), name: l.table.clone() })
@@ -152,6 +161,32 @@ pub fn links_inside(table: str, tables: [str], links: [Link]) -> str {
     let chosen = tables.to_vec()
     for l in links { if l.table == table && std.Vec.contains(chosen, l.target) { out.push(",\n  foreign key (${listed(.Sqlite, l.columns)}) references ${bloodql.catalog.quoted(l.target)} (${listed(.Sqlite, l.targets)})${when_gone(l.gone)}") } }
     out
+}
+
+/// What DuckDB only takes while it makes a table, which are its links and the rules that links from other tables need. A link needs a table that is there already,
+/// so one of two that point at each other stays out, and so does one to the table itself, since no row could go in before the one it points at.
+/// Says the lines for `create table`, what stays out, and which unique indexes are done with it.
+pub fn duck_rules(place: str, table: str, keys: [str], done: [str], links: [Link], indexes: [Index]) -> (str, Vec<str>, Vec<str>) {
+    let out = ""
+    let left: Vec<str> = []
+    let used: Vec<str> = []
+    let ready = done.to_vec()
+    let needed: Vec<str> = []
+    for l in links {
+        let columns = listed(.DuckDb, l.targets)
+        if l.target != table || l.table == table || columns == listed(.DuckDb, keys) || std.Vec.contains(needed, columns) { continue }
+        needed.push(columns.clone())
+        out.push(",\n    unique ($columns)")
+        for i in indexes { if i.table == table && i.unique && listed(.DuckDb, i.columns) == columns { used.push(i.name.clone()) } }
+    }
+    for l in links {
+        if l.table != table { continue }
+        if l.target == table { left.push("the link from $table to itself, which DuckDB would check before its rows are in"); continue }
+        if !std.Vec.contains(ready, l.target) { continue }
+        out.push(",\n    foreign key (${listed(.DuckDb, l.columns)}) references ${bloodql.intake.path(.DuckDb, bloodql.intake.Table { schema: place.clone(), name: l.target.clone() })} (${listed(.DuckDb, l.targets)})")
+        if when_gone(l.gone) != "" { left.push("what happens to ${l.table} when a row of ${l.target} is deleted, which DuckDB always refuses") }
+    }
+    (move out, move left, move used)
 }
 
 /// Lets PostgreSQL go on counting behind the highest number that came in.
@@ -339,6 +374,8 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
     if r.to == .MySql { out.first = ["use ${bloodql.catalog.name_in(.MySql, r.place)}"] }
     for (name, sql) in again.kinds { out.kinds.push(Step { about: name.clone(), sql: sql.clone(), may_be: true }) }
     let made: Vec<str> = []
+    // Unique indexes that became rules of their table.
+    let inside: Vec<(str, str)> = []
     let long: Vec<(str, str)> = []
     for name in order {
         let i = 0u64
@@ -361,6 +398,14 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
             made.push(name.clone())
             if alike {
                 for (one, sql) in again.tables { if one == name { copy.make = "$start$sql" } }
+                if r.to == .DuckDb {
+                    let there: Vec<str> = []
+                    for one in made { if one != name { there.push(one.clone()) } }
+                    for one in r.known { if !std.Vec.contains(names, one) { there.push(one.clone()) } }
+                    let (sql, left) = bloodql.compare.duck_linked(copy.make, there)
+                    copy.make = move sql
+                    for one in left { if one == name { out.left.push("the link from $name to itself, which DuckDB would check before its rows are in") } else if std.Vec.contains(names, one) { out.left.push("the link from $name to $one") } }
+                }
                 for (one, sql) in again.parts { if one == name { copy.make.push(";\n$sql") } }
                 // The database works these out again by itself.
                 for k in 0..copy.goes.len() { if r.fields[i][copy.goes[k].from].filled == "g" { copy.goes[k].on = false } }
@@ -378,6 +423,22 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
             } else if r.to == .Sqlite && !convex {
                 let sql = bloodql.crossing.create(r.to, copy.table, copy.goes, copy.keys)
                 copy.make = "${sql[0..sql.len() - 2]}${links_inside(name, names, r.links)}\n)"
+            } else if r.to == .DuckDb && !convex {
+                // Both ends of a link are of one type there.
+                for l in r.links { if l.table == name && l.target != name && std.Vec.contains(made, l.target) {
+                    for c in out.copies { if c.table.name == l.target { for at in 0..l.columns.len() { let column: view str = l.columns[at]; for g in c.goes { if c.fields[g.from].name == l.targets[at] {
+                        for k in 0..copy.goes.len() { if r.fields[i][copy.goes[k].from].name == column { copy.goes[k].kind = g.kind.clone() } }
+                    } } } } }
+                } }
+                let own: Vec<str> = []
+                for k in copy.keys { own.push(r.fields[i][k].name.clone()) }
+                let (rules, stays, used) = duck_rules(r.place, name, own, made, r.links, r.indexes)
+                for one in stays { out.left.push(one.clone()) }
+                for one in used { inside.push((name.clone(), one.clone())) }
+                if rules != "" {
+                    let sql = bloodql.crossing.create(r.to, copy.table, copy.goes, copy.keys)
+                    copy.make = "${sql[0..sql.len() - 2]}$rules\n)"
+                }
             }
         }
         if r.to == .Postgres { for one in counters(r.place, copy.table.name, if r.there[i] is .Some(_) { r.old[i] } else { r.fields[i] }) { if alike || r.there[i] is .Some(_) { out.after.push(one.clone()) } } }
@@ -416,7 +477,9 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
         return out
     }
     let odd = 0u64
-    for one in after(r.to, r.place, made, r.indexes, r.links, long) { out.after.push(one.clone()) }
+    let rest: Vec<Index> = []
+    for one in r.indexes { let gone = false; for (table, name) in inside { if one.table == table && one.name == name { gone = true } }; if !gone { rest.push(one.clone()) } }
+    for one in after(r.to, r.place, made, rest, r.links, long) { out.after.push(one.clone()) }
     for _ in r.odd { odd += 1 }
     if r.to == .ClickHouse || r.to == .Trino { if r.indexes.len() > 0 || r.links.len() > 0 { out.left.push("indexes and links, which ${r.to.name()} does not have") } } else if odd > 0 { out.left.push("$odd ${if odd == 1 { "index" } else { "indexes" }} written in a way only ${r.from.name()} knows") }
     out.left.push("defaults, rules, views and functions")
@@ -454,4 +517,13 @@ test "MOVE-02 indexes and links are written for the engine they go to" {
     assert lite.len() == 2 && lite[0].sql == "create index \"by_day\" on \"orders\" (\"day\", \"shop\")"
     assert links_inside("lines", ["orders", "lines"], l) == ",\n  foreign key (\"shop\", \"nr\") references \"orders\" (\"shop\", \"nr\") on delete cascade"
     assert links_inside("lines", ["lines"], l) == ""
+    // DuckDB takes links while it makes a table, and only to what is one of a kind there.
+    let duck = after(.DuckDb, "main", ["orders", "lines"], i, l, [])
+    assert duck.len() == 2 && duck[1].sql == "create unique index \"lines_by_day\" on \"main\".\"lines\" (\"day\")"
+    let (rules, left, used) = duck_rules("main", "orders", ["id"], ["orders"], l, [Index { table: "orders", name: "pair", unique: true, columns: ["shop", "nr"] }])
+    assert rules == ",\n    unique (\"shop\", \"nr\")" && left.len() == 0 && used == ["pair"]
+    let (links, stays, _) = duck_rules("main", "lines", ["id"], ["orders", "lines"], l, [])
+    assert links == ",\n    foreign key (\"shop\", \"nr\") references \"main\".\"orders\" (\"shop\", \"nr\")" && stays.len() == 1
+    let (none, itself, _) = duck_rules("main", "staff", ["id"], ["staff"], [Link { table: "staff", name: "c", columns: ["boss"], target: "staff", targets: ["id"] }], [])
+    assert none == "" && itself.len() == 1
 }

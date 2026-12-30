@@ -1,6 +1,7 @@
 // Brings newer versions of this app. What is new is signed, and every file is checked against that before anything of it
 // is used. The new version is made ready beside the old one, and both change places in one step, so there is always a whole
-// app where the app is.
+// app where the app is. It also brings the engines that only some people need, such as the one for DuckDB files.
+#include "duck.h"
 #include "process.h"
 #include "web.h"
 
@@ -78,15 +79,40 @@ static bool signed_by(const char *key_hex, const char *signature_hex, const char
     return good;
 }
 
+static void hang_up(Session *s, Web *web) {
+    show(s, NULL);
+    wire_close(&web->wire);
+}
+
+typedef struct { char *text; size_t room; } Moved;
+static void hear_moved(void *hears, const char *name, const char *value) {
+    Moved *m = hears;
+    if (strcasecmp(name, "location") == 0) snprintf(m->text, m->room, "%s", value);
+}
+
 // Asks for an address. Only encrypted, except on this computer itself, which is how the tests do it.
-static bool ask(Session *s, Web *web, const char *url, const char *more, Result *r) {
+// `moved` is how often the server may send it on to another address, which only a file with a known checksum does.
+static bool ask(Session *s, Web *web, const char *url, const char *more, int moved, Result *r) {
     Address a;
-    char why[320];
-    if (!web_address(url, &a) || (!a.tls && !web_here(a.host))) { result_fail(r, BQL_ERROR, "The address for updates could not be read."); return false; }
+    char why[320], next[PATH_ROOM], there[PATH_ROOM + 300];
+    if (!web_address(url, &a) || (!a.tls && !web_here(a.host))) { result_fail(r, BQL_ERROR, "The address of the server could not be read."); return false; }
     if (!web_reach(&web->wire, s, a.host, a.port, a.tls, r)) return false;
     show(s, web);
     wire_patience(&web->wire, 30);
-    if (stopped(s) || !web_ask(web, &a, more, NULL) || web->code != 200) {
+    Moved to = { next, sizeof next };
+    next[0] = 0;
+    if (moved) { web->heard = hear_moved; web->hears = &to; }
+    bool heard = !stopped(s) && web_ask(web, &a, more, NULL);
+    if (heard && moved && web->code >= 301 && web->code <= 308 && next[0]) {
+        hang_up(s, web);
+        memset(web, 0, sizeof *web);
+        if (a.tls && next[0] != '/' && strncmp(next, "https://", 8) != 0) { result_fail(r, BQL_ERROR, "The server sent this on to an address without encryption."); return false; }
+        // A path alone is on the same server.
+        if (next[0] == '/') snprintf(there, sizeof there, "%s://%s:%s%s", a.tls ? "https" : "http", a.host, a.port, next);
+        else snprintf(there, sizeof there, "%s", next);
+        return ask(s, web, there, more, moved - 1, r);
+    }
+    if (!heard || web->code != 200) {
         if (web->code) snprintf(why, sizeof why, "%s answered with %d.", a.host, web->code);
         else snprintf(why, sizeof why, "%s did not answer.", a.host);
         show(s, NULL);
@@ -96,16 +122,12 @@ static bool ask(Session *s, Web *web, const char *url, const char *more, Result 
     }
     return true;
 }
-static void hang_up(Session *s, Web *web) {
-    show(s, NULL);
-    wire_close(&web->wire);
-}
 
 // The values are the public key, and a header that says which version asks. The answer is the signature on one line and
 // what is new after it. Nothing is passed on that was not signed.
 static void look(Session *s, const Statement *st, Result *r) {
     Web web = { 0 };
-    if (!ask(s, &web, st->sql, st->values[2], r)) return;
+    if (!ask(s, &web, st->sql, st->values[2], 0, r)) return;
     Buf all = { 0 };
     char some[4096];
     size_t n;
@@ -208,12 +230,54 @@ uint32_t bql_renews(const uint8_t *text, uint64_t len) {
     return 0;
 }
 
+// Writes what lies at an address into a new file. It has to be exactly this long and have this checksum.
+// The session hears how much is there. A failure says why, or `spoiled` when something else arrived.
+static bool bring(Session *s, const char *url, int moved, uint64_t size, const uint8_t *want, const char *file, const char *no_room, const char *spoiled, Result *r) {
+    Web web = { 0 };
+    uint64_t got = 0;
+    uint8_t have[32];
+    char some[16384];
+    size_t n;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) abort();
+    FILE *out = fopen(file, "wbx");
+    bool good = out && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1, asked = false;
+    if (!good) result_fail(r, BQL_ERROR, no_room);
+    else good = asked = ask(s, &web, url, "", moved, r);
+    if (asked) {
+        while (good && got <= size && (n = web_some(&web, some, sizeof some)) > 0) {
+            got += n;
+            good = got <= size && fwrite(some, 1, n, out) == n && EVP_DigestUpdate(ctx, some, n) == 1 && !stopped(s);
+            s->seen_bytes = got;
+        }
+        hang_up(s, &web);
+    }
+    if (out) good = fclose(out) == 0 && good;
+    if (asked && (!good || got != size || EVP_DigestFinal_ex(ctx, have, NULL) != 1 || memcmp(want, have, sizeof have) != 0)) {
+        good = false;
+        result_fail(r, BQL_LOST, spoiled);
+    }
+    EVP_MD_CTX_free(ctx);
+    return good;
+}
+
+// Everything in this folder is on the disk after this, also when the computer loses power.
+static void settle(const char *path) {
+#ifdef __APPLE__
+    (void)path;
+    sync();
+#else
+    int folder = open(path, O_RDONLY | O_CLOEXEC);
+    if (folder >= 0) { syncfs(folder); close(folder); }
+#endif
+}
+
 // The values are the size, the checksum, the folder of the app, the version that comes and the one that is here now.
 static void fetch(Session *s, const Statement *st, Result *r) {
-    uint64_t size = strtoull(st->values[1], NULL, 10), got = 0;
+    uint64_t size = strtoull(st->values[1], NULL, 10);
     const char *sum = st->values[2], *home = st->values[3], *version = st->values[4], *now = st->values[5];
     char part[PATH_ROOM], file[PATH_ROOM], fresh[PATH_ROOM], ready[PATH_ROOM], path[PATH_ROOM + 64];
-    uint8_t want[32], have[32];
+    uint8_t want[32];
     if (size == 0 || size > MOST_FILE || !from_hex(sum, want, sizeof want) || !beside(home, "part", "", part) || !beside(home, "part", "/file", file) || !beside(home, "part", "/app", fresh) || !beside(home, "new", "", ready)) {
         result_fail(r, BQL_ERROR, "The update could not be read.");
         return;
@@ -221,27 +285,11 @@ static void fetch(Session *s, const Statement *st, Result *r) {
     int lock = hold(home);
     if (lock < 0) { result_fail(r, BQL_ERROR, "Another window is getting the update."); return; }
     drop(part);
-    Web web = { 0 };
-    FILE *out = NULL;
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx) abort();
-    bool good = mkdir(part, 0700) == 0 && (out = fopen(file, "wb")) && EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1;
-    if (!good) { result_fail(r, BQL_ERROR, "There is no room to write the update."); goto done; }
-    if (!ask(s, &web, st->sql, "", r)) { good = false; goto done; }
-    char some[16384];
-    size_t n;
-    while (good && got <= size && (n = web_some(&web, some, sizeof some)) > 0) {
-        got += n;
-        good = got <= size && fwrite(some, 1, n, out) == n && EVP_DigestUpdate(ctx, some, n) == 1 && !stopped(s);
-    }
-    hang_up(s, &web);
-    good = fclose(out) == 0 && good;
-    out = NULL;
-    if (!good || got != size || EVP_DigestFinal_ex(ctx, have, NULL) != 1 || memcmp(want, have, sizeof want) != 0) {
-        good = false;
-        result_fail(r, BQL_LOST, "The update did not arrive whole, so it was thrown away.");
-        goto done;
-    }
+    static const char no_room[] = "There is no room to write the update.";
+    bool good = mkdir(part, 0700) == 0;
+    if (!good) { result_fail(r, BQL_ERROR, no_room); goto done; }
+    good = bring(s, st->sql, 0, size, want, file, no_room, "The update did not arrive whole, so it was thrown away.", r);
+    if (!good) goto done;
     good = mkdir(fresh, 0700) == 0;
     if (good) {
 #ifdef __APPLE__
@@ -275,20 +323,78 @@ static void fetch(Session *s, const Statement *st, Result *r) {
     snprintf(path, sizeof path, "%s/version", part);
     good = good && write_text(path, version);
     // A computer that loses power now must not find half an app later.
-    int folder = open(part, O_RDONLY | O_CLOEXEC);
-#ifdef __APPLE__
-    sync();
-#else
-    if (folder >= 0) syncfs(folder);
-#endif
-    if (folder >= 0) close(folder);
+    settle(part);
     if (good) { drop(ready); good = rename(part, ready) == 0; }
-    if (!good) result_fail(r, BQL_ERROR, "There is no room to write the update.");
+    if (!good) result_fail(r, BQL_ERROR, no_room);
     else answer(r, version, strlen(version));
 done:
-    if (out) fclose(out);
-    EVP_MD_CTX_free(ctx);
     if (!good) drop(part);
+    close(lock);
+}
+
+// Makes a folder and every one above it that is missing.
+static bool make_folder(const char *path) {
+    char all[PATH_ROOM];
+    if (snprintf(all, sizeof all, "%s", path) >= (int)sizeof all) return false;
+    for (char *p = all + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(all, 0700) != 0 && errno != EEXIST) return false;
+        *p = '/';
+    }
+    return mkdir(all, 0700) == 0 || errno == EEXIST;
+}
+
+// Brings an engine. The values are the size, the checksum, the folder it goes into and the name of its one file in the archive.
+// Everything happens beside that folder, which only appears once the engine is whole and runs here.
+static void engine(Session *s, const Statement *st, Result *r) {
+    uint64_t size = strtoull(st->values[1], NULL, 10);
+    const char *folder = st->values[3], *name = st->values[4], *slash = strrchr(folder, '/');
+    char above[PATH_ROOM], hold_at[PATH_ROOM], part[PATH_ROOM], file[PATH_ROOM + 64], there[PATH_ROOM + 64];
+    uint8_t want[32];
+    static const char no_room[] = "There is no room to write the DuckDB engine.";
+    if (size == 0 || size > MOST_FILE || !from_hex(st->values[2], want, sizeof want) || folder[0] != '/' || !slash || slash == folder || strlen(folder) + 8 >= PATH_ROOM || !*name || strlen(name) > 48 || strchr(name, '/')) {
+        result_fail(r, BQL_ERROR, "The DuckDB engine could not be read.");
+        return;
+    }
+    snprintf(above, sizeof above, "%.*s", (int)(slash - folder), folder);
+    snprintf(hold_at, sizeof hold_at, "%s.lock", folder);
+    snprintf(part, sizeof part, "%s.part", folder);
+    snprintf(file, sizeof file, "%s/file", part);
+    snprintf(there, sizeof there, "%s/%s", folder, name);
+    if (!make_folder(above)) { result_fail(r, BQL_ERROR, no_room); return; }
+    int lock = open(hold_at, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0) { result_fail(r, BQL_ERROR, no_room); return; }
+    // Another window may be at it, and what it brings is good for this one as well.
+    while (flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        if (stopped(s)) { close(lock); result_fail(r, BQL_CANCELLED, "Stopped."); return; }
+        usleep(100000);
+    }
+    s->seen_bytes = 0;
+    drop(part);
+    bool good = access(there, R_OK) == 0;
+    if (!good) {
+        good = mkdir(part, 0700) == 0;
+        if (!good) result_fail(r, BQL_ERROR, no_room);
+        good = good && bring(s, st->sql, 5, size, want, file, no_room, "The DuckDB engine did not arrive whole, so it was thrown away.", r);
+        if (good) {
+            const char *unpack[] = { "tar", "-xzf", file, "-C", part, name, NULL };
+            good = run_program(unpack, NULL, NULL) == 0 && remove(file) == 0;
+            settle(part);
+            if (good) { drop(folder); good = rename(part, folder) == 0; }
+            if (!good) result_fail(r, BQL_ERROR, no_room);
+        }
+        if (!good) drop(part);
+    }
+    if (good) {
+        Result tried = { 0 };
+        bql_duck_home((const uint8_t *)folder, strlen(folder));
+        good = duck_library(&tried);
+        result_forget(&tried);
+        if (good) answer(r, "ready", 5);
+        else { drop(folder); result_fail(r, BQL_ERROR, "The DuckDB engine does not run on this computer."); }
+    }
+    if (!good && stopped(s)) result_fail(r, BQL_CANCELLED, "Stopped.");
     close(lock);
 }
 
@@ -296,6 +402,7 @@ static void renew_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
     if (st->params == 3 && strcmp(st->values[0], "look") == 0) look(s, st, r);
     else if (st->params == 6 && strcmp(st->values[0], "fetch") == 0) fetch(s, st, r);
+    else if (st->params == 5 && strcmp(st->values[0], "engine") == 0) engine(s, st, r);
     else result_fail(r, BQL_ERROR, "The update could not be read.");
 }
 

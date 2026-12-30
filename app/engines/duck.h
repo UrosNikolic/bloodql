@@ -105,6 +105,8 @@ DUCK_MAYBE(DUCK_DECLARE)
 
 // Finds the library and loads it. False with the reason in `r` when there is none.
 bool duck_library(Result *r);
+// Says where the engine that BloodQL fetched lies.
+void bql_duck_home(const uint8_t *text, uint64_t len);
 
 // What a type is made of, with its values of this moment beside it, so that reading a value asks for nothing again.
 typedef struct Shape {
@@ -158,6 +160,12 @@ bool duck_begin(Duck *d, DuckWay way, Result *r);
 // The work is over. A file that nobody needs is let go soon after, so that other programs can have it.
 void duck_done(Duck *d);
 void duck_stop(Duck *d);
+// Whether this is a DuckDB file. One that is open here is not touched for it.
+uint32_t bql_duck_is(const uint8_t *text, uint64_t len);
+// Copies the whole file, while nobody can change it.
+bool duck_save(Duck *d, const char *to, Result *r);
+// Puts another file in its place. Gives the name that the old one has from now on, or null.
+char *duck_replace(Duck *d, const char *from, Result *r);
 // One statement of a request, with the file open for it already.
 bool duck_one(Session *s, Request *q, const Statement *st, Result *r);
 // Takes over what DuckDB says about a mistake in `sql`, which can be null.

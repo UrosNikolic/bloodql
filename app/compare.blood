@@ -69,6 +69,8 @@ priv struct Steps {
     last: Vec<str> = []
     gone: Vec<str> = []
     rebuilds: Vec<bloodql.db.Statement> = []
+    /// Tables of DuckDB that differ, each with the columns that can simply be added.
+    again: Vec<(str, Vec<str>)> = []
 }
 
 priv fn word(s: str, at: u64) -> (str, u64) {
@@ -166,6 +168,9 @@ priv fn part_of(all: [Part], group: str, name: str) -> Option<u64> {
     .None
 }
 
+/// Whether links are made with their table and at no other time.
+priv fn with_links(kind: bloodql.db.Kind) -> bool { kind == .Sqlite || kind == .DuckDb }
+
 priv fn is_link(text: str) -> bool {
     let (one, at) = word(text, 0)
     let (what, after) = if one == "constraint" { word(text, bloodql.ddl.token(text, at).to) } else { (one, at) }
@@ -219,7 +224,7 @@ priv fn unlinked(kind: bloodql.db.Kind, script: str) -> str {
     let kept = ""
     for d in all {
         let text = s[d.from..d.to].clone()
-        if is_link(text) && kind != .Sqlite { continue }
+        if is_link(text) && !with_links(kind) { continue }
         kept.push(if kept == "" { "\n    $text" } else { ",\n    $text" })
     }
     let head = s[0..all[0].from]
@@ -584,13 +589,13 @@ priv fn adds_in_place(text: str) -> bool {
 }
 
 /// The columns that come after all the others when that is the only difference between two SQLite tables, so no row has to be written again.
-priv fn at_the_end(old: [Part], new: [Part]) -> Vec<str> {
+priv fn at_the_end(old: [Part], new: [Part], kind: bloodql.db.Kind) -> Vec<str> {
     let out: Vec<str> = []
     let i = 0u64
     for n in new {
         if i < old.len && old[i].group == n.group && tight(old[i].text) == tight(n.text) { i += 1; continue }
         // Columns stand before the rules, so a new one is only last when no column of the old table is left.
-        if n.group != "column" || (i < old.len && old[i].group == "column") || !adds_in_place(n.text) { return [] }
+        if n.group != "column" || (i < old.len && old[i].group == "column") || !(if kind == .DuckDb { duck_adds(n.text) } else { adds_in_place(n.text) }) { return [] }
         out.push(n.text.clone())
     }
     if i == old.len { out } else { [] }
@@ -600,8 +605,9 @@ priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: st
     let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone() }
     let table = path(kind, to, mine.object.name)
     if kind == .MySql && (mine.object.kind == "table with history" || model.object.kind == "table with history") { steps.history.push(table.clone()) }
-    let a = if kind == .SqlServer { mine.script.clone() } else { bare(mine.script, to) }
-    let b = if kind == .SqlServer { made(kind, model, from, to) } else { bare(model.script, from) }
+    // DuckDB does not name a schema before a script runs, so the names in it have to stay whole.
+    let a = if kind == .SqlServer || kind == .DuckDb { mine.script.clone() } else { bare(mine.script, to) }
+    let b = if kind == .DuckDb { model.script.clone() } else if kind == .SqlServer { made(kind, model, from, to) } else { bare(model.script, from) }
     let old = parts(kind, a)
     let new = parts(kind, b)
     // A table that was not read in full would look as if everything in it was deleted.
@@ -609,13 +615,13 @@ priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: st
         d.by_hand.push("Its script could not be read, so it was left alone")
         return d
     }
-    if kind == .Sqlite {
+    if with_links(kind) {
         let was = bloodql.ddl.first(a)
         let will = bloodql.ddl.first(b)
         if tight(bloodql.ddl.renamed(was, "x")) != tight(bloodql.ddl.renamed(will, "x")) {
-            let more = if options(a) == options(b) { at_the_end(old, new) } else { [] }
-            for one in more { steps.columns.push("alter table $table add column $one") }
-            if more.len() == 0 {
+            let more = if options(a) == options(b) { at_the_end(old, new, kind) } else { [] }
+            if kind == .DuckDb { steps.again.push((mine.object.name.clone(), more.clone())) } else { for one in more { steps.columns.push("alter table $table add column $one") } }
+            if more.len() == 0 && kind == .Sqlite {
                 let made = "bloodql new ${mine.object.name}"
                 steps.rebuilds.push(bloodql.db.Statement { sql: bloodql.ddl.renamed(will, bloodql.catalog.name_in(kind, made)), values: [.Some(mine.object.name.clone()), .Some(made)] })
             }
@@ -707,6 +713,10 @@ priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: boo
             steps.kinds.push(move add)
             d.lines.push("New value ${now[i]}")
         }
+    } else if kind == .DuckDb && (what == "enum" || what == "type") {
+        // The tables write out what it holds, so those that use it differ as well and are gone by then.
+        steps.links_off.push(bloodql.objects.dropped(kind, own))
+        steps.kinds.push(will.clone())
     } else if (kind == .Postgres && (what == "materialized view" || (what == "view" && !longer))) || kind == .Sqlite || (kind == .MySql && what != "view" && !bloodql.catalog.maria(steps.server)) {
         let drop = bloodql.objects.dropped(kind, own, steps.server)
         if what == "view" || what == "materialized view" { steps.no_views.push(Made { name: mine.object.name.clone(), uses: mine.script.clone(), text: drop }); steps.views.push(as_is(mine.object.name, will)); steps.moved.push(mine.object.name.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
@@ -930,6 +940,7 @@ pub struct Afresh {
 
 /// `tables` says which tables come along. The rest only comes when one of them needs it, or with `all`.
 pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: bool) -> Afresh {
+    if kind == .DuckDb && model.schema != to { return afresh(kind, duck_side(model, to), to, tables, all) }
     let out = Afresh {}
     let from = model.schema.clone()
     let base: Vec<Made> = []
@@ -946,7 +957,7 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
             if !std.Vec.contains(tables.to_vec(), name) { continue }
             let table = path(kind, to, name)
             base.push(Made { name: name.clone(), uses: script.clone(), text: unlinked(kind, script) })
-            for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
+            for p in parts(kind, script) { if is_link(p.text) && !with_links(kind) && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
             for one in tail(kind, script) { out.last.push((name.clone(), one.clone())) }
         } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else {
             kinds.push(as_is(name, script))
@@ -994,7 +1005,8 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
 /// What has to change in `mine` to match `model`. Nothing runs here.
 /// `server` is the version of PostgreSQL that is changed.
 pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) -> Found {
-    let out = Found { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain }, batches: kind == .SqlServer }
+    if kind == .DuckDb && mine.schema != model.schema { return between(kind, mine, duck_side(model, mine.schema), server) }
+    let out = Found { mode: if kind == .Postgres || kind == .SqlServer || kind == .DuckDb { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain }, batches: kind == .SqlServer }
     let steps = Steps { server }
     let from = model.schema.clone()
     let to = mine.schema.clone()
@@ -1011,7 +1023,7 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) 
             if like_table(t.object) {
                 let table = path(kind, to, t.object.name)
                 steps.tables.push(as_is(t.object.name, unlinked(kind, script)))
-                for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links.push("alter table $table add ${p.text}") } }
+                for p in parts(kind, script) { if is_link(p.text) && !with_links(kind) && t.object.kind != "partition" { steps.links.push("alter table $table add ${p.text}") } }
                 for one in tail(kind, script) {
                     if kind == .SqlServer { steps.indexes.push(one.clone()) } else { steps.last.push(one.clone()) }
                 }
@@ -1037,8 +1049,8 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) 
         let d = Difference { state: .Gone, kind: t.object.kind.clone(), name: called(t.object) }
         if like_table(t.object) {
             let table = path(kind, to, t.object.name)
-            for p in parts(kind, t.script) { if p.group == "rule" && is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links_off.insert(0, "alter table $table drop ${if kind == .MySql { "foreign key" } else { "constraint" }} ${bloodql.catalog.name_in(kind, p.name)}") catch { _ => () } } }
-            steps.gone.push(if t.object.kind == "partition" { "drop table if exists $table" } else { "drop table $table" })
+            for p in parts(kind, t.script) { if p.group == "rule" && is_link(p.text) && !with_links(kind) && t.object.kind != "partition" { steps.links_off.insert(0, "alter table $table drop ${if kind == .MySql { "foreign key" } else { "constraint" }} ${bloodql.catalog.name_in(kind, p.name)}") catch { _ => () } } }
+            if kind != .DuckDb { steps.gone.push(if t.object.kind == "partition" { "drop table if exists $table" } else { "drop table $table" }) }
         } else {
             let own = t.object.clone()
             own.schema = to.clone()
@@ -1059,6 +1071,21 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) 
     steps.undo = move first
     let new_tables: Vec<str> = []
     for one in in_order(steps.tables) { new_tables.push(one.text.clone()) }
+    if kind == .DuckDb {
+        let wanted: Vec<str> = []
+        for (name, more) in steps.again { if more.len() == 0 { wanted.push(name.clone()) } }
+        let (first, then, refused) = duck_tables(mine, model, wanted, mut steps)
+        for (name, why) in refused { for i in 0..out.list.len() { if out.list[i].name == name && out.list[i].state == .Changed { out.list[i].lines = []; out.list[i].by_hand.push(why.clone()) } } }
+        for (name, more) in steps.again {
+            // One that is written again for another one has them already.
+            let own = path(kind, to, name)
+            if !std.Vec.contains(first, "drop table $own") { for one in more { steps.columns.push("alter table $own add column $one") } }
+        }
+        let types = steps.links_off
+        steps.links_off = move first
+        for one in types { steps.links_off.push(one.clone()) }
+        new_tables = move then
+    }
     let new_views: Vec<str> = []
     for one in in_order(steps.views) { new_views.push(one.text.clone()) }
     // Deleting a table would take linked rows along, so that needs the same care as making one again.

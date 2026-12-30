@@ -55,6 +55,8 @@ bool duck_library(Result *r) {
     // The window has a button for this one.
     free(r->code);
     r->code = copy_text("engine");
+    free(r->hint);
+    r->hint = copy_text("It comes with one click when a person opens the file in BloodQL, or with `bloodql get duckdb` in a terminal.");
     return false;
 }
 

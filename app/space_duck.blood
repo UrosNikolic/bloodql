@@ -1,0 +1,44 @@
+/// How large the tables of a DuckDB file are. It keeps rows by column, in blocks, and tells for every piece of a column which
+/// block it is in. Small pieces of several tables can share one block, so each gets its part of it, and together they are the file.
+namespace bloodql.space
+
+/// Tables in one question.
+priv const TOGETHER: u64 = 200
+
+priv const DUCK_PARTS: str = r#"), spots as (select nr, piece, unnest(list_append(additional_block_ids, block_id)) as block from pieces),
+    shares as (select block, count(*) as n from spots where block >= 0 group by block),
+    weights as (select nr, piece, sum(b.block_size / n) as bytes from spots join shares using (block), (select max(block_size) as block_size from pragma_database_size()) b group by nr, piece)"#
+
+priv fn duck_path(schema: str, name: str) -> str { bloodql.edits.literal(.DuckDb, .Some("${bloodql.catalog.space_in(.DuckDb, schema)}.${bloodql.catalog.name_in(.DuckDb, name)}")) }
+
+/// The questions that together tell the size of every table there is.
+pub fn duck_tables(has: bloodql.catalog.Contents) -> Vec<str> {
+    let out: Vec<str> = []
+    let (names, parts): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..has.objects.len() + 1 {
+        let last = i == has.objects.len()
+        if last || names.len() == TOGETHER {
+            if names.len() > 0 {
+                out.push("with pieces as (${std.text.join(parts, " union all ")}$DUCK_PARTS select 'table', s, n, cast(coalesce((select sum(bytes) from weights w where w.nr = t.nr), 0) as bigint), null, (select d.estimated_size from duckdb_tables() d where cast(d.table_oid as varchar) = t.id limit 1), null, null, null, null from (values ${std.text.join(names, ", ")}) t(nr, s, n, id)")
+            }
+            names = []
+            parts = []
+            if last { break }
+        }
+        let o: view bloodql.catalog.Object = has.objects[i]
+        if o.kind != "table" { continue }
+        let at = names.len()
+        names.push("($at, ${bloodql.edits.literal(.DuckDb, .Some(o.schema.clone()))}, ${bloodql.edits.literal(.DuckDb, .Some(o.name.clone()))}, ${bloodql.edits.literal(.DuckDb, .Some(o.id.clone()))})")
+        parts.push("select $at as nr, 0 as piece, block_id, additional_block_ids from pragma_storage_info(${duck_path(o.schema, o.name)})")
+    }
+    out
+}
+
+/// The columns of one table, with how DuckDB packed each.
+pub fn duck_pieces(schema: str, name: str) -> str {
+    let path = duck_path(schema, name)
+    "with pieces as (select 0 as nr, column_id as piece, block_id, additional_block_ids from pragma_storage_info($path)$DUCK_PARTS
+select c.column_name, cast(coalesce(w.bytes, 0) as bigint), null, 'packed with ' || c.packed from
+    (select column_id, any_value(column_name) as column_name, string_agg(distinct compression, ', ' order by compression) filter (where segment_type <> 'VALIDITY' and compression <> 'Constant') as packed from pragma_storage_info($path) group by column_id) c
+    left join weights w on w.piece = c.column_id order by 2 desc"
+}

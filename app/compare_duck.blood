@@ -1,0 +1,213 @@
+/// What is special about comparing and copying whole schemas of DuckDB. It takes links only while it makes a table, refuses to delete
+/// a table that another one points at, and looks for a counter or a macro in a default where the reader stands, not where the table is.
+namespace bloodql.compare
+
+/// Words that a name of the schema can stand behind, wherever they are.
+const DUCK_BEFORE: [str; 14] = ["table", "view", "sequence", "type", "macro", "on", "from", "join", "references", "into", "update", "column", "function", "exists"]
+/// Words that end the list behind `from`.
+const DUCK_ENDS: [str; 11] = ["where", "select", "group", "order", "having", "limit", "union", "set", "values", "window", "qualify"]
+
+/// Where the name of a schema with its dot ends, when one stands here.
+priv fn duck_prefix(text: str, at: u64, schema: str) -> Option<u64> {
+    for one in ["${bloodql.catalog.space_in(.DuckDb, schema)}.", "${bloodql.catalog.easy_space(.DuckDb, schema)}."] { if std.text.starts_with(text[at..text.len()], one) { return .Some(at + one.len()) } }
+    .None
+}
+
+/// A script that was read in one schema, written so that it means the same in another one. `names` are the things of the first.
+fn duck_placed(text: str, names: [str], from: str, to: str) -> str {
+    if from == to || text == "" { return text.clone() }
+    let place = if to == "main" || to == "" { "" } else { "${bloodql.catalog.easy_space(.DuckDb, to)}." }
+    let own = names.to_vec()
+    let out = ""
+    let copied = 0u64
+    let at = 0u64
+    let (before, listed) = ("", false)
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { break }
+        at = t.to
+        let word = text[t.from..t.to].clone()
+        let low = std.text.lower(word)
+        if before == "." { before = low; continue }
+        if text.byte(t.from) == '\'' {
+            // A counter is named in a text, such as `nextval('stock.boxes_seq')`.
+            if before == "nextval(" || before == "currval(" {
+                let start = duck_prefix(text, t.from + 1, from) ?? t.from + 1
+                out.push("${text[copied..t.from + 1]}$place")
+                copied = start
+            }
+            before = low
+            continue
+        }
+        if duck_prefix(text, t.from, from) is .Some(end) {
+            out.push("${text[copied..t.from]}$place")
+            copied = end
+            at = bloodql.ddl.token(text, end).to
+            before = "name"
+            continue
+        }
+        let next = bloodql.ddl.token(text, t.to)
+        let called = next.to > next.from && text.byte(next.from) == '('
+        let spot = false
+        for one in DUCK_BEFORE { if before == one { spot = true } }
+        if listed && (before == "," || before == "(") { spot = true }
+        if (spot || called) && std.Vec.contains(own, bloodql.ddl.plain(word)) { out.push("${text[copied..t.from]}$place"); copied = t.from }
+        if low == "from" || low == "join" { listed = true } else { for one in DUCK_ENDS { if low == one { listed = false } } }
+        before = if low == "(" && (before == "nextval" || before == "currval") { "$before(" } else { low }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+/// The same side as it would be in another schema.
+fn duck_side(side: Side, to: str) -> Side {
+    if side.schema == to { return side.clone() }
+    let names: Vec<str> = []
+    for t in side.things { names.push(t.object.name.clone()) }
+    let out = Side { schema: to.clone() }
+    for t in side.things {
+        let one = t.clone()
+        one.object.schema = to.clone()
+        one.script = duck_placed(t.script, names, side.schema, to)
+        out.things.push(move one)
+    }
+    out
+}
+
+/// The name of the table that each link of a script goes to.
+fn duck_targets(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in bloodql.changes.duck_links(bloodql.ddl.first(script)) {
+        // The last part of a name such as `stock.boxes`.
+        let (at, name) = (0u64, "")
+        loop { let t = bloodql.ddl.token(one, at); if t.to == t.from { break }; at = t.to; if one[t.from..t.to] != "." { name = bloodql.ddl.plain(one[t.from..t.to].clone()) } }
+        out.push(move name)
+    }
+    out
+}
+
+/// A `create table` that only links to tables that are there by then, and the names of the others.
+pub fn duck_linked(script: str, there: [str]) -> (str, Vec<str>) {
+    let s = bloodql.ddl.first(script)
+    let left: Vec<str> = []
+    let ready = there.to_vec()
+    for target in duck_targets(s) { if !std.Vec.contains(ready, target) && !std.Vec.contains(left, target) { left.push(target.clone()) } }
+    if left.len() == 0 { return (move s, move left) }
+    let all = bloodql.ddl.definitions(s)
+    let kept: Vec<str> = []
+    for d in all {
+        let text = std.text.trim(s[d.from..d.to]).clone()
+        let gone = false
+        for one in duck_targets("create table x (a int, $text)") { if std.Vec.contains(left, one) { gone = true } }
+        if gone && is_link(text) { continue }
+        if gone { if bloodql.ddl.clause(text, ["references"]) is .Some(r) { text = std.text.trim(text[0..r.from]).clone() } }
+        kept.push(move text)
+    }
+    ("${s[0..all[0].from]}${std.text.join(kept, ", ")}${s[all[all.len() - 1].to..s.len()]}", move left)
+}
+
+/// Whether DuckDB adds this column to a table that is there. It takes no rules with it, and none that is always needed.
+fn duck_adds(text: str) -> bool { adds_in_place(text) && bloodql.ddl.clause(text, ["not"]) is .None }
+
+/// A table on its way from one script to another. One that is new has no old script, and one that goes no new one.
+struct DuckTable { name: str, was: str = "", will: str = "", again: bool = false }
+
+/// The names both scripts have, apart from what is worked out from others.
+priv fn duck_kept(was: str, will: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let old: Vec<str> = []
+    for p in parts(.DuckDb, was) { if p.group == "column" { old.push(p.name.clone()) } }
+    for p in parts(.DuckDb, will) { if p.group == "column" && std.Vec.contains(old, p.name) && bloodql.ddl.clause(p.text, ["generated"]) is .None { out.push(bloodql.catalog.name_in(.DuckDb, p.name)) } }
+    out
+}
+
+/// Every table that has to be written again, with those that point at it. `wanted` has the ones that differ.
+priv fn duck_reach(all: [DuckTable], wanted: [str]) -> Vec<str> {
+    let out = wanted.to_vec()
+    loop {
+        let more = false
+        for t in all {
+            if t.was == "" || std.Vec.contains(out, t.name) { continue }
+            for one in duck_targets(t.was) { if std.Vec.contains(out, one) && !std.Vec.contains(out, t.name) { out.push(t.name.clone()); more = true } }
+        }
+        if !more { return out }
+    }
+}
+
+/// What deletes, makes and fills the tables, in an order in which no link is ever broken. The first list runs before types are changed and the second after.
+/// `wanted` are the tables that differ too much for a change in place. Those that cannot be written again come back with the reason.
+fn duck_tables(mine: Side, model: Side, wanted: [str], mut steps: Steps) -> (Vec<str>, Vec<str>, Vec<(str, str)>) {
+    let all: Vec<DuckTable> = []
+    for t in mine.things { if like_table(t.object) { all.push(DuckTable { name: t.object.name.clone(), was: t.script.clone() }) } }
+    for t in model.things {
+        if !like_table(t.object) { continue }
+        let found = false
+        for i in 0..all.len() { if all[i].name == t.object.name { all[i].will = t.script.clone(); found = true } }
+        if !found { all.push(DuckTable { name: t.object.name.clone(), will: t.script.clone() }) }
+    }
+    let refused: Vec<(str, str)> = []
+    let chosen: Vec<str> = []
+    for one in wanted {
+        let why = ""
+        for name in duck_reach(all, [one.clone()]) { for t in all { if t.name == name && std.Vec.contains(duck_targets(t.was), name) && t.will != "" { why = "$name links to itself. DuckDB cannot write such a table again, so take that rule away first" } } }
+        if why == "" { chosen.push(one.clone()) } else { refused.push((one.clone(), why)) }
+    }
+    let again = duck_reach(all, chosen)
+    let first: Vec<str> = []
+    let then: Vec<str> = []
+    let gone: Vec<Made> = []
+    let made: Vec<Made> = []
+    for t in all {
+        let rewritten = std.Vec.contains(again, t.name) && t.was != "" && t.will != ""
+        if t.was != "" && (t.will == "" || rewritten) { gone.push(Made { name: t.name.clone(), uses: std.text.join(duck_targets(t.was), " "), text: "" }) }
+        if t.will != "" && (t.was == "" || rewritten) { made.push(Made { name: t.name.clone(), uses: std.text.join(duck_targets(t.will), " "), text: t.will.clone() }) }
+        if rewritten { first.push("create temp table ${duck_keeps(t.name)} as select ${std.text.join(duck_kept(t.was, t.will), ", ")} from ${path(.DuckDb, mine.schema, t.name)}") }
+    }
+    let drops: Vec<str> = []
+    for one in in_order(gone) { drops.insert(0, "drop table ${path(.DuckDb, mine.schema, one.name)}") catch { _ => () } }
+    for one in drops { first.push(one.clone()) }
+    for one in in_order(made) {
+        then.push(bloodql.ddl.renamed(bloodql.ddl.first(one.text), path(.DuckDb, mine.schema, one.name)))
+        let whole = false
+        for t in all { if t.name == one.name && t.was != "" { whole = true; let names = std.text.join(duck_kept(t.was, t.will), ", "); then.push("insert into ${path(.DuckDb, mine.schema, t.name)} ($names) select $names from temp.${duck_keeps(t.name)}"); then.push("drop table temp.${duck_keeps(t.name)}") } }
+        // Its indexes and notes went with it, and those that differ are on the list already.
+        if whole { for more in tail(.DuckDb, one.text) { if !holds(steps.last, more) { steps.last.push(more.clone()) } } }
+    }
+    (move first, move then, move refused)
+}
+
+priv fn duck_keeps(name: str) -> str { bloodql.catalog.quoted("bloodql keeps $name") }
+
+test "DUCK-14 a script of DuckDB means the same in another schema" {
+    let names = ["mood", "s", "p", "c", "twice", "v"]
+    for (from, to, was, will) in [
+        ("main", "z", "CREATE TABLE p(id INTEGER DEFAULT(nextval('s')) PRIMARY KEY, p INTEGER, t INTEGER DEFAULT(twice(2)), c INTEGER, FOREIGN KEY (p) REFERENCES c(id));", "CREATE TABLE z.p(id INTEGER DEFAULT(nextval('z.s')) PRIMARY KEY, p INTEGER, t INTEGER DEFAULT(z.twice(2)), c INTEGER, FOREIGN KEY (p) REFERENCES z.c(id));"),
+        ("z", "main", "CREATE TABLE z.p(id INTEGER DEFAULT(nextval('z.s')) PRIMARY KEY, t INTEGER DEFAULT(z.twice(2)), FOREIGN KEY (p) REFERENCES z.c(id));", "CREATE TABLE p(id INTEGER DEFAULT(nextval('s')) PRIMARY KEY, t INTEGER DEFAULT(twice(2)), FOREIGN KEY (p) REFERENCES c(id));"),
+        ("z", "a b", "CREATE INDEX i ON z.p(c);", "CREATE INDEX i ON \"a b\".p(c);"),
+        ("main", "z", "CREATE INDEX p ON p(c);", "CREATE INDEX p ON z.p(c);"),
+        ("main", "z", "CREATE VIEW v AS SELECT twice(p.id), p.c, 'from p' FROM p , c WHERE (p.id = c.id) ORDER BY c;", "CREATE VIEW z.v AS SELECT z.twice(p.id), p.c, 'from p' FROM z.p , z.c WHERE (p.id = c.id) ORDER BY c;"),
+        ("main", "z", "comment on column \"main\".\"p\".\"c\" is 'p';", "comment on column z.\"p\".\"c\" is 'p';"),
+    ] {
+        let got = duck_placed(was, names, from, to)
+        assert got == will
+    }
+}
+
+priv fn table(name: str, script: str) -> Thing { Thing { object: bloodql.catalog.Object { schema: "main", name: name.clone(), kind: "table", form: .Table }, script: script.clone() } }
+
+test "DUCK-15 tables of DuckDB that point at each other are written again in an order it takes" {
+    let mine = Side { schema: "main", things: [table("p", "CREATE TABLE p(id INTEGER PRIMARY KEY, n VARCHAR);"), table("c", "CREATE TABLE c(id INTEGER, p INTEGER, FOREIGN KEY (p) REFERENCES p(id));\n\nCREATE INDEX ci ON c(id);"), table("old", "CREATE TABLE old(p INTEGER, FOREIGN KEY (p) REFERENCES p(id));")] }
+    let model = Side { schema: "main", things: [table("c", "CREATE TABLE c(id INTEGER, p INTEGER, FOREIGN KEY (p) REFERENCES p(id));\n\nCREATE INDEX ci ON c(id);"), table("p", "CREATE TABLE p(id INTEGER PRIMARY KEY, n INTEGER, m DATE);")] }
+    let steps = Steps {}
+    let (first, then, refused) = duck_tables(mine, model, ["p"], mut steps)
+    assert refused.len() == 0
+    assert first == ["create temp table \"bloodql keeps p\" as select \"id\", \"n\" from \"main\".\"p\"", "create temp table \"bloodql keeps c\" as select \"id\", \"p\" from \"main\".\"c\"", "drop table \"main\".\"old\"", "drop table \"main\".\"c\"", "drop table \"main\".\"p\""]
+    assert std.text.starts_with(then[0], "create table \"main\".\"p\" (") && std.text.starts_with(then[3], "create table \"main\".\"c\" (")
+    assert then[1] == "insert into \"main\".\"p\" (\"id\", \"n\") select \"id\", \"n\" from temp.\"bloodql keeps p\"" && then[2] == "drop table temp.\"bloodql keeps p\""
+    assert steps.last.len() == 1 && std.text.starts_with(steps.last[0], "CREATE INDEX ci")
+    let boss = Side { schema: "main", things: [table("s", "CREATE TABLE s(id INTEGER PRIMARY KEY, boss INTEGER, FOREIGN KEY (boss) REFERENCES s(id));")] }
+    let (_, _, why) = duck_tables(boss, boss, ["s"], mut steps)
+    assert why.len() == 1
+    let (alone, left) = duck_linked("CREATE TABLE s(id INTEGER PRIMARY KEY, boss INTEGER, FOREIGN KEY (boss) REFERENCES s(id));", ["p"])
+    assert alone == "CREATE TABLE s(id INTEGER PRIMARY KEY, boss INTEGER)" && left == ["s"]
+}

@@ -151,3 +151,87 @@ test "DUCK-12 a file of statements runs in DuckDB as one change, or leaves out w
         assert wrong == ""
     }
 }
+
+priv fn duck_fields(session: u64, kind: bloodql.db.Kind, schema: str, name: str) -> Vec<bloodql.catalog.Field> needs { bloodql.db.Engines, std.sys.Clock } {
+    let o = bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), kind: "table" }
+    assert bloodql.db.run(session, 1, .Read, 100, [bloodql.catalog.fields_statement(kind, o)])
+    let f = bloodql.db.wait_for(session, 1, 20_000)
+    let fields = bloodql.catalog.fields(f.handle, f.rows)
+    bloodql.db.Engines.free(f.handle)
+    fields
+}
+
+@tag("lab")
+test "DUCK-13 a table of DuckDB goes into every other database and comes back as it was" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (own, s) = duck_place("cross")
+        let dir = std.os.temp_dir("/tmp", "bloodql_duck")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let name = "duck_${std.sys.Clock.wall().ns}"
+        let wrong = ""
+        let made = duck_ask(s, "create type mood as enum ('sad', 'happy'); create table a (id bigint primary key, small smallint, tiny utinyint, big ubigint, huge hugeint, exact decimal(20, 6), short float, real_ double, yes boolean, day date, \"at\" timestamp, seen timestamptz, clock time, words varchar, bytes blob, u uuid, j json, l varchar[], n integer[], s struct(a integer, b varchar[]), m map(varchar, date), f float[3], e mood, span interval);
+insert into a values (9007199254740993, -7, 255, 18446744073709551615, 170141183460469231731687303715884105727, 12345678901234.567890, 0.1, 0.1, true, '1969-07-20', '2026-02-03 04:05:06.123456', '2026-02-03 04:05:06.123+05', '10:11:12.5', 'it''s \"é\" 😀' || chr(10) || '\\N, ', from_hex('00ff10'), '11111111-2222-3333-4444-555555555555', '{\"a\": [1, null], \"b\": \"x\"}', ['a', null, 'b, \"c\"'], [1, null, 3], {'a': 1, 'b': ['x', null]}, map {'k': date '2026-01-01'}, [0.5, 1, 2], 'happy', interval '1 month 2 days 03:04:05.5'), (1, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null)")
+        if made != "2 " { wrong.push("made $made\n") }
+        let maria = bloodql.db.Engines.open(3, "host='127.0.0.1' port='56331' user='root' sslmode='disable'", "lab-only", "", "", "")
+        let lite = "$dir/a.sqlite"
+        std.sys.Fs.write_atomic(lite, "")?
+        let others = [
+            (bloodql.db.Kind.Postgres, bloodql.db.Engines.open(0, "host='127.0.0.1' port='56419' dbname='shop' user='postgres' sslmode='disable'", "lab-only", "", "", ""), name.clone()),
+            (.MySql, bloodql.db.Engines.open(3, "host='127.0.0.1' port='56484' user='root' sslmode='disable'", "lab-only", "", "", ""), name.clone()),
+            (.MySql, maria, name.clone()),
+            (.ClickHouse, bloodql.db.Engines.open(4, "host='127.0.0.1' port='56426' user='default' sslmode='disable'", "lab-only", "", "", ""), name.clone()),
+            (.Sqlite, bloodql.db.Engines.open(1, lite, "", "", "", ""), "main"),
+            (.DuckDb, duck_place("there").1, "main"),
+            // The same file, through a session of its own.
+            (.DuckDb, bloodql.db.Engines.open(15, own, "", "", "", ""), "main"),
+        ]
+        let nr = 0u64
+        for (kind, there, schema) in others {
+            nr += 1
+            if schema != "main" {
+                assert bloodql.db.run(there, 1, .Plain, 0, [bloodql.db.Statement.of("create ${if kind == .Postgres { "schema" } else { "database" }} $schema")])
+                let got = duck_took(there)
+                if std.text.starts_with(got, "failed") { wrong.push("$nr $got\n"); continue }
+            }
+            let types = ""
+            for back in [false, true] {
+                let (from, to) = if back { (kind, bloodql.db.Kind.DuckDb) } else { (bloodql.db.Kind.DuckDb, kind) }
+                let (reads, writes) = if back { (there, s) } else { (s, there) }
+                let source = bloodql.intake.Table { schema: if back { schema.clone() } else { "main" }, name: if back { "there" } else { "a" } }
+                let fields = duck_fields(reads, from, source.schema, source.name)
+                let ends = bloodql.crossing.Ends { from, to }
+                let copy = bloodql.crossing.Copy {
+                    ends, source, fields: fields.clone(), table: bloodql.intake.Table { schema: if back { "main" } else { schema.clone() }, name: if back { "back$nr" } else { "there" } }
+                    goes: bloodql.crossing.new_goes(ends, fields, nr == 7), keys: bloodql.crossing.keys(ends, fields), new: true, one_file: nr == 7
+                }
+                // A person sees both when it starts, and picks these types. SQLite has no whole number this large, and ClickHouse keeps bytes as text.
+                if kind == .Sqlite && !back { copy.goes[3].kind = "text" }
+                if kind == .ClickHouse && back { copy.goes[14].kind = "blob" }
+                assert bloodql.crossing.start(reads, 5, writes, 1, copy, dir)
+                let got = duck_took(writes)
+                bloodql.db.Engines.cancel(reads, 5)
+                if got != "2 IMPORT" { wrong.push("$nr ${if back { "back" } else { "there" }} $got\n") }
+                if back { for g in copy.goes { types.push(" ${g.name} ${g.kind}") } }
+            }
+            // The types may be others, so the values are compared the way they are written.
+            let off: Vec<str> = []
+            for f in duck_fields(s, .DuckDb, "main", "a") {
+                let n = "\"${f.name}\""
+                let y = "try_cast(y.$n as ${f.kind})"
+                let y2 = if std.text.contains(f.kind, "(") && !std.text.starts_with(f.kind, "decimal") && !std.text.starts_with(f.kind, "enum") || std.text.ends_with(f.kind, "]") || f.kind == "json" { "try_cast(try_cast(y.$n as json) as ${f.kind})" } else { y }
+                // Others keep a moment as the time in UTC.
+                if f.name == "seen" { y2 = "try_cast(y.seen::varchar || '+00' as timestamptz)" }
+                // A list of ClickHouse is never missing, only empty.
+                if kind == .ClickHouse && std.text.ends_with(f.kind, "[]") { y2 = "nullif($y2, [])" }
+                off.push("case when x.$n is not distinct from $y or x.$n is not distinct from $y2 then '' else '${f.name} ' || coalesce(y.$n::varchar, 'null') || '  ' end")
+            }
+            let got = duck_ask(s, "select ${std.text.join(off, " || ")} from a x join back$nr y on x.id = y.id::bigint order by x.id")
+            if got != "2 ; ; " { wrong.push("$nr differs $got\n   $types\n") }
+            if schema != "main" && bloodql.db.run(there, 1, .Plain, 0, [bloodql.db.Statement.of("drop ${if kind == .Postgres { "schema" } else { "database" }} $schema${if kind == .Postgres { " cascade" } else { "" }}")]) { let _ = duck_took(there) }
+            bloodql.db.Engines.close(there)
+        }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

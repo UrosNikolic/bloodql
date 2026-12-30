@@ -4,6 +4,7 @@
 #include "duck.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,9 +12,9 @@
 #include <time.h>
 #include <unistd.h>
 
-// How long a file stays open for the next question, how long another program may keep us out, and how long to wait for
-// somebody here who holds on to the file. All in milliseconds.
-enum { LINGER = 3000, PATIENCE = 3000, TURN = 10000 };
+// How long a file stays open for the next question, and after a change, when nobody else could even read it. How long another
+// program may keep us out, and how long to wait for somebody here who holds on to the file. All in milliseconds.
+enum { LINGER = 3000, LINGER_WRITTEN = 500, PATIENCE = 3000, TURN = 10000 };
 
 struct DuckFile {
     DuckFile *next;
@@ -22,6 +23,10 @@ struct DuckFile {
     pthread_cond_t changed;
     void *db;
     DuckWay way;
+    // Opened for an agent, and by now nothing outside of it can be reached any more.
+    bool sealed;
+    // Somebody copies or replaces the file as a whole, so nobody opens it.
+    bool away;
     // How many are at work, how many hold on to it, and how many wait to have it another way.
     uint32_t users, working, holding, waiting;
     int64_t idle;
@@ -52,6 +57,7 @@ static void shut(DuckFile *f) {
     if (f->db) duckdb_close(&f->db);
     f->db = NULL;
     f->way = DUCK_SHUT;
+    f->sealed = false;
 }
 
 static bool unneeded(const DuckFile *f) { return f->db && !f->working && !f->holding; }
@@ -63,11 +69,11 @@ static void *watch(void *nothing) {
         bool any = false;
         for (DuckFile *f = files; f; f = f->next) {
             pthread_mutex_lock(&f->lock);
-            if (unneeded(f)) { if (now() - f->idle >= LINGER) shut(f); else any = true; }
+            if (unneeded(f)) { if (now() - f->idle >= (f->way == DUCK_WRITES ? LINGER_WRITTEN : LINGER)) shut(f); else any = true; }
             pthread_mutex_unlock(&f->lock);
         }
         struct timespec until;
-        soon(&until, 500);
+        soon(&until, 250);
         if (any) pthread_cond_timedwait(&files_changed, &files_lock, &until);
         else pthread_cond_wait(&files_changed, &files_lock);
     }
@@ -91,13 +97,13 @@ uint32_t bql_duck_is(const uint8_t *text, uint64_t len) {
     return open;
 }
 
-Duck *duck_join(Session *s) {
+static Duck *join(Session *s, const char *target) {
     Duck *d = calloc(1, sizeof *d);
     if (!d) abort();
     d->s = s;
     // The same file under another name is still the same file.
-    char *path = realpath(s->target, NULL);
-    if (!path) path = copy_text(s->target);
+    char *path = realpath(target, NULL);
+    if (!path) path = copy_text(target);
     pthread_mutex_lock(&files_lock);
     DuckFile *f = files;
     while (f && strcmp(f->path, path)) f = f->next;
@@ -123,6 +129,8 @@ Duck *duck_join(Session *s) {
     free(path);
     return d;
 }
+
+Duck *duck_join(Session *s) { return join(s, s->target); }
 
 void duck_leave(Duck *d) {
     DuckFile *f = d->file;
@@ -212,8 +220,6 @@ static bool open_file(DuckFile *f, DuckWay way, const Session *s, Result *r) {
         // DuckDB would fetch programs by itself when a query needs one. A person is asked first.
         duckdb_set_config(config, "autoinstall_known_extensions", "false");
         if (way != DUCK_WRITES) duckdb_set_config(config, "access_mode", "READ_ONLY");
-        // What an agent reads stays inside the database. This cannot be turned back on while the file is open.
-        if (way == DUCK_GUARDED) duckdb_set_config(config, "enable_external_access", "false");
         bool ok = !duckdb_open_ext(f->path, &f->db, config, &why);
         duckdb_destroy_config(&config);
         if (ok) { f->way = way; return true; }
@@ -238,10 +244,15 @@ static bool prepare(Duck *d, Result *r) {
     for (uint32_t i = 0; start && i < start->statements; i++) {
         DuckResult said;
         bool ok = !duckdb_query(d->con, start->list[i].sql, &said);
+        const char *what = ok ? NULL : duckdb_result_error(&said);
+        // Attached files belong to all connections together, so the second one finds them there.
+        if (what && strstr(what, "already exists")) ok = true;
+        // An agent has no way out any more, and what needed one was done by the first connection.
+        if (what && d->file->sealed && strstr(what, "disabled by configuration")) ok = true;
         if (!ok) {
             char why[1500];
             Result *own = result_new();
-            duck_failure(own, duckdb_result_error(&said), NULL);
+            duck_failure(own, what, NULL);
             snprintf(why, sizeof why, "What runs after connecting did not work. %.1300s", own->error);
             result_drop(own);
             result_fail(r, BQL_LOST, why);
@@ -254,6 +265,20 @@ static bool prepare(Duck *d, Result *r) {
     return true;
 }
 
+// What an agent reads stays inside the database. DuckDB lets nobody turn this back while the file is open. The second one also
+// covers the file itself, whose raw bytes would show what is hidden.
+static bool seal(Duck *d, Result *r) {
+    static const char *const LINES[] = { "set enable_external_access = false", "set disabled_filesystems = 'LocalFileSystem'" };
+    bool ok = true;
+    for (size_t i = 0; ok && i < 2; i++) {
+        DuckResult said;
+        ok = !duckdb_query(d->con, LINES[i], &said);
+        duckdb_destroy_result(&said);
+    }
+    if (!ok) result_fail(r, BQL_LOST, "This version of DuckDB cannot keep an agent inside the file.");
+    return ok;
+}
+
 bool duck_begin(Duck *d, DuckWay way, Result *r) {
     DuckFile *f = d->file;
     int64_t until = now() + TURN;
@@ -263,7 +288,9 @@ bool duck_begin(Duck *d, DuckWay way, Result *r) {
         if (d->s->cancelled || d->s->closing) { result_fail(r, BQL_CANCELLED, "Stopped."); ok = false; break; }
         // Whoever came first to change it gets it before somebody new starts to read, unless they hold on to it themselves.
         bool polite = f->waiting > (waits ? 1u : 0u) && !d->holds && f->working;
-        if (f->db && fits(f->way, way) && !polite) break;
+        // The first one to open it for an agent closes the ways out before anybody else starts.
+        bool open = f->way == DUCK_GUARDED && !f->sealed && f->working;
+        if (f->db && fits(f->way, way) && !polite && !open && !f->away) break;
         if (!f->working && !f->holding) {
             if (f->db && !fits(f->way, way)) shut(f);
             if (!f->db && !open_file(f, way, d->s, r)) { ok = false; break; }
@@ -288,12 +315,13 @@ bool duck_begin(Duck *d, DuckWay way, Result *r) {
     bool fresh = ok && !d->con;
     if (fresh && duckdb_connect(f->db, &d->con)) { d->con = NULL; result_fail(r, BQL_LOST, "DuckDB gave no connection to this file."); ok = false; }
     pthread_mutex_unlock(&f->lock);
-    if (ok && fresh && !prepare(d, r)) {
+    bool guard = fresh && way == DUCK_GUARDED && !f->sealed;
+    if (ok && fresh) {
+        ok = prepare(d, r) && (!guard || seal(d, r));
         pthread_mutex_lock(&f->lock);
-        duckdb_disconnect(&d->con);
-        d->con = NULL;
+        if (!ok) { duckdb_disconnect(&d->con); d->con = NULL; }
+        else if (guard) { f->sealed = true; pthread_cond_broadcast(&f->changed); }
         pthread_mutex_unlock(&f->lock);
-        ok = false;
     }
     if (!ok && d->working) duck_done(d);
     return ok;
@@ -321,4 +349,156 @@ void duck_stop(Duck *d) {
     if (d->working && d->con) duckdb_interrupt(d->con);
     pthread_cond_broadcast(&f->changed);
     pthread_mutex_unlock(&f->lock);
+}
+
+// ---- the file as a whole
+
+// Everybody else here is out of the file and it is closed, with nothing of it left in the log beside it.
+static bool duck_alone(Duck *d, Result *r) {
+    DuckFile *f = d->file;
+    char log[1100];
+    struct stat about;
+    snprintf(log, sizeof log, "%s.wal", f->path);
+    bool late = stat(log, &about) == 0 && about.st_size > 0;
+    if (d->holds) { result_fail(r, BQL_ERROR, "Keep or take back the open transaction first."); return false; }
+    if (!duck_begin(d, late ? DUCK_WRITES : DUCK_READS, r)) return false;
+    int64_t until = now() + TURN;
+    pthread_mutex_lock(&f->lock);
+    while (f->working > 1 || f->holding || f->away) {
+        if (d->s->cancelled || d->s->closing || now() >= until) {
+            pthread_mutex_unlock(&f->lock);
+            result_fail(r, d->s->cancelled ? BQL_CANCELLED : BQL_ERROR, d->s->cancelled ? "Stopped." : "Another tab is still working with this file. Finish there first.");
+            duck_done(d);
+            return false;
+        }
+        struct timespec next;
+        soon(&next, 100);
+        pthread_cond_timedwait(&f->changed, &f->lock, &next);
+    }
+    f->away = true;
+    pthread_mutex_unlock(&f->lock);
+    if (late) { DuckResult said; duckdb_query(d->con, "checkpoint", &said); duckdb_destroy_result(&said); }
+    pthread_mutex_lock(&f->lock);
+    shut(f);
+    pthread_mutex_unlock(&f->lock);
+    if (stat(log, &about) != 0 || about.st_size == 0) return true;
+    result_fail(r, BQL_ERROR, "The last changes of this file are still in the log beside it, and they could not be written into it.");
+    pthread_mutex_lock(&f->lock);
+    f->away = false;
+    pthread_mutex_unlock(&f->lock);
+    duck_done(d);
+    return false;
+}
+
+static void duck_everybody(Duck *d) {
+    pthread_mutex_lock(&d->file->lock);
+    d->file->away = false;
+    pthread_mutex_unlock(&d->file->lock);
+    duck_done(d);
+}
+
+// Every byte of a file, while no other program can write to it. The new one is only for its owner.
+static bool copy_file(Session *s, const char *from, const char *to, Result *r) {
+    enum { PIECE = 1 << 20 };
+    int in = open(from, O_RDONLY | O_CLOEXEC), out = -1;
+    struct flock wants = { .l_type = F_RDLCK, .l_whence = SEEK_SET };
+    struct stat about;
+    bool ok = false;
+    char why[1200];
+    if (in < 0 || fstat(in, &about) != 0) { snprintf(why, sizeof why, "%s could not be read.", from); result_fail(r, BQL_ERROR, why); }
+    else if (fcntl(in, F_SETLK, &wants) != 0) result_fail(r, BQL_ERROR, "Another program is writing to this file. Try again when it is done.");
+    else if ((out = open(to, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600)) < 0) { snprintf(why, sizeof why, "%s could not be written. %s.", to, strerror(errno)); result_fail(r, BQL_ERROR, why); }
+    else {
+        char *piece = malloc(PIECE);
+        if (!piece) abort();
+        uint64_t done = 0;
+        ssize_t n = 0;
+        ok = true;
+        while (ok && !s->cancelled && !s->closing && (n = read(in, piece, PIECE)) > 0) {
+            for (ssize_t at = 0, w; ok && at < n; at += w) if ((w = write(out, piece + at, (size_t)(n - at))) <= 0) { ok = false; break; }
+            done += (uint64_t)n;
+            // Parts of a thousand, like every other backup of a file.
+            s->seen_bytes = done;
+            s->seen_rows = about.st_size ? done * 1000 / (uint64_t)about.st_size : 1000;
+        }
+        if (!ok || n < 0) { result_fail(r, BQL_ERROR, strerror(errno)); ok = false; }
+        else if (s->cancelled || s->closing) { result_fail(r, BQL_CANCELLED, "Stopped."); ok = false; }
+        free(piece);
+    }
+    if (out >= 0) {
+        ok = fsync(out) == 0 && ok;
+        ok = close(out) == 0 && ok;
+        if (!ok) { unlink(to); if (r->status == BQL_OK) result_fail(r, BQL_ERROR, "The copy could not be finished."); }
+    }
+    if (in >= 0) close(in);
+    return ok;
+}
+
+bool duck_save(Duck *d, const char *to, Result *r) {
+    if (!duck_alone(d, r)) return false;
+    bool ok = copy_file(d->s, d->file->path, to, r);
+    duck_everybody(d);
+    return ok;
+}
+
+// Whether DuckDB opens this file and finds its tables.
+static bool reads(const char *path, Result *r) {
+    void *db = NULL, *con = NULL, *config = NULL;
+    char *why = NULL;
+    duckdb_create_config(&config);
+    duckdb_set_config(config, "access_mode", "READ_ONLY");
+    bool ok = !duckdb_open_ext(path, &db, config, &why);
+    if (ok && !duckdb_connect(db, &con)) {
+        DuckResult said;
+        ok = !duckdb_query(con, "select count(*) from duckdb_tables()", &said);
+        duckdb_destroy_result(&said);
+        duckdb_disconnect(&con);
+    }
+    if (ok) duckdb_close(&db);
+    duckdb_destroy_config(&config);
+    if (!ok) {
+        char text[1400];
+        snprintf(text, sizeof text, "This file could not be opened, so nothing was changed. %.1200s", why ? why : "");
+        result_fail(r, BQL_ERROR, text);
+    }
+    duckdb_free(why);
+    return ok;
+}
+
+char *duck_replace(Duck *d, const char *from, Result *r) {
+    DuckFile *f = d->file;
+    size_t room = strlen(f->path) + 32;
+    char *part = malloc(room), *kept = malloc(room);
+    if (!part || !kept) abort();
+    snprintf(part, room, "%s.part", f->path);
+    snprintf(kept, room, "%s.before", f->path);
+    for (int i = 2; access(kept, F_OK) == 0 && i < 1000; i++) snprintf(kept, room, "%s.before%d", f->path, i);
+    unlink(part);
+    // Closing a file that is also open in another window would let other programs write to it there. So that window
+    // waits, and what is only in the log beside the file comes along.
+    Duck *source = join(d->s, from);
+    char log[1100];
+    snprintf(log, sizeof log, "%s.wal", source->file->path);
+    pthread_mutex_lock(&source->file->lock);
+    bool shared = source->file->users > 1 || access(log, F_OK) == 0;
+    pthread_mutex_unlock(&source->file->lock);
+    bool ok = source->file != f, still = false;
+    if (!ok) result_fail(r, BQL_ERROR, "This is the file that is open. Choose a backup of it.");
+    if (ok && shared) ok = still = duck_alone(source, r);
+    ok = ok && copy_file(d->s, from, part, r);
+    if (still) duck_everybody(source);
+    duck_leave(source);
+    ok = ok && reads(part, r);
+    if (ok && (ok = duck_alone(d, r))) {
+        struct stat about;
+        if (stat(f->path, &about) == 0) chmod(part, about.st_mode & 0777);
+        // Both names change in one step each, so there is a whole file under this name or under the other at any moment.
+        ok = rename(f->path, kept) == 0;
+        if (ok && rename(part, f->path) != 0) { rename(kept, f->path); ok = false; }
+        if (!ok) result_fail(r, BQL_ERROR, strerror(errno));
+        duck_everybody(d);
+    }
+    if (!ok) { unlink(part); free(kept); kept = NULL; }
+    free(part);
+    return kept;
 }

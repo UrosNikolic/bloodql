@@ -576,6 +576,23 @@ static bool measures(const char *p) {
     return word(p, n, "select") || word(p, n, "with") || word(p, n, "values");
 }
 
+// Whether this only plans a change. MariaDB refuses even that in a transaction that only reads.
+static bool plans_change(const char *sql) {
+    const char *p = skip(sql);
+    if (strncasecmp(p, "explain", 7)) return false;
+    p = skip(p + 7);
+    if (!strncasecmp(p, "format", 6)) {
+        p = skip(p + 6);
+        if (*p != '=') return false;
+        p = skip(p + 1);
+        while (isalpha((unsigned char)*p)) p++;
+        p = skip(p);
+    }
+    size_t n = 0;
+    while (isalpha((unsigned char)p[n])) n++;
+    return word(p, n, "update") || word(p, n, "delete") || word(p, n, "insert") || word(p, n, "replace");
+}
+
 // A read only transaction stops every change to tables. It does not stop a procedure that ends it,
 // a server setting, or a file written on the server, so those never reach the server at all.
 // What runs after connecting may also set something for its own session.
@@ -981,7 +998,9 @@ static void attempt(Session *s, Request *q, Result *r) {
     uint32_t i = 0;
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
-        if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
+        // Where changes are allowed anyway, a plan for one may be asked for, and what it could have touched goes back.
+        bool plan = c->maria && q->flags & BQL_TRIAL && plans_change(st->sql);
+        if (read && !simple(c, r, plan ? "START TRANSACTION" : "START TRANSACTION READ ONLY")) { ok = false; break; }
         ok = q->flags & BQL_HAND ? by_hand(s, q, st, r, i) : in_its_words(s, q, st, r, i);
         s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {

@@ -156,3 +156,42 @@ test "MARIA-04 plans become steps with their rows and times, and advice that Mar
         }
     }
 }
+
+@tag("lab")
+test "MARIA-05 plans a change where changes are allowed, and touches nothing" {
+    provide { bloodql.db.Engines } {
+        for port in MARIAS {
+            let s = on_mysql(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            let changes = ["update orders set total = total + 1 where customer_id = 5", "delete from orders where total = 5", "insert into orders select * from orders where id < 0", "replace into orders select * from orders where id = 1"]
+            for sql in changes {
+                let whole = "${bloodql.explain.before(sql, .MySql, false, number_of(port))}$sql"
+                let r = did(s, .Look, [bloodql.db.Statement.of(whole)])
+                assert "$port $sql ${r.failure.message}" == "$port $sql "
+                let .Some(p) = bloodql.plan_of(r, .MySql) else { assert "$port $sql" == "a plan"; return }
+                bloodql.db.Engines.free(r.handle)
+                assert p.steps.len() > 0 && !p.measured
+                // Where only reading is allowed the server refuses even the plan.
+                let no = did(s, .Read, [bloodql.db.Statement.of(whole)])
+                assert no.failure.code == "1792"
+                bloodql.db.Engines.free(no.handle)
+                assert bloodql.explain.unplannable(sql, .MySql, number_of(port), false) && !bloodql.explain.unplannable(sql, .MySql, number_of(port), true) && !bloodql.explain.unplannable(sql, .MySql, 0, false)
+            }
+            // The same way of asking lets no change through.
+            for sql in ["update orders set total = 0 where id = 1", "explain format=json select 1; delete from orders", "analyze format=json delete from orders where id = 1", "analyze delete from orders where id = 1"] {
+                let r = did(s, .Look, [bloodql.db.Statement.of(sql)])
+                assert "$sql ${r.status == .Ok}" == "$sql false"
+                bloodql.db.Engines.free(r.handle)
+            }
+            // A function that writes would run while the server looks for the best plan.
+            for sql in ["drop table if exists plan_test", "create table plan_test (id int)", "drop function if exists plan_writes", "create function plan_writes() returns int deterministic begin insert into plan_test values (1); return 5; end"] {
+                let r = did(s, .Plain, [bloodql.db.Statement.of(sql)])
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+            bloodql.db.Engines.free(did(s, .Look, [bloodql.db.Statement.of("explain format=json update orders set total = 1 where id = plan_writes()")]).handle)
+            assert told(s, bloodql.db.Statement.of("select count(*), 1, 1, 1, 1, 1 from plan_test")) == "0|1|1|1|1|1\n"
+            for sql in ["drop table plan_test", "drop function plan_writes"] { bloodql.db.Engines.free(did(s, .Plain, [bloodql.db.Statement.of(sql)]).handle) }
+        }
+    }
+}

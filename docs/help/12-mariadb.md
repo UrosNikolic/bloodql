@@ -6,7 +6,7 @@ Sign in with any password that MariaDB knows, from the oldest kind to `ed25519`,
 
 ## Tables that keep their history
 
-The list calls them tables with history. Right-click one and choose See its history. A query opens with every version of its rows, and below it one with the table as it was a day ago.
+The list calls them tables with history. Right-click one and choose See its history. Every version of its rows comes, the newest first. Below that query is one with the table as it was a day ago.
 
 ```
 select *

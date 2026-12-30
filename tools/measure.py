@@ -8258,7 +8258,7 @@ def slow_filter(display, mouse, system, env):
 class Hands:
     """Works in the window by the names of what is on screen, with a lab server behind it."""
 
-    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "sqlserver": ("ms25", 56625, "sa")}
+    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "mariadb": ("ma131", 56331, "root"), "sqlserver": ("ms25", 56625, "sa")}
 
     def __init__(self, display, mouse, base):
         sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8284,6 +8284,8 @@ class Hands:
     def start(self, engine, port=None):
         """An empty database of our own, and a connection to it."""
         self.engine, (self.server, home, self.user) = engine, self.SERVERS[engine]
+        if engine == "mariadb":
+            self.engine = engine = "mysql"
         if engine == "mysql":
             self.sql(f"drop database if exists {self.base}; create database {self.base}")
         elif engine == "sqlserver":
@@ -10199,6 +10201,27 @@ def pressed_once(display, mouse, system, env):
                     os.remove(os.path.join(h.home, file))
         confirm("KEYS-09", "One press of Ctrl Shift N opens one window while the app is busy", seen == [2] * 4, seen)
     finally:
+        h.close()
+
+
+def past_of_a_table(display, mouse, system, env):
+    """The history of a MariaDB table, from the menu of the table to its rows."""
+    h = Hands(display, mouse, "window_past")
+    h.start("mariadb")
+    try:
+        h.sql(f"create table {h.at('prices')} (id int primary key, price int) with system versioning; insert into {h.at('prices')} values (1, 111); update {h.at('prices')} set price = 222; update {h.at('prices')} set price = 333")
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.until(lambda: any(n["name"].startswith("prices, ") for n in h.tree()))
+            spot = next(n["box"] for n in h.tree() if n["name"].startswith("prices, "))
+            mouse.click(int(spot[0] + 60), int(spot[1] + spot[3] / 2), 0x111)
+            time.sleep(0.5)
+            h.press("See its history")
+            came = h.until(lambda: all(v in [n["name"] for n in h.tree()] for v in ("111", "222", "333")))
+            confirm("MARIA-17", "See its history shows every version of the rows by itself", came and run.alive(), h.words()[-600:])
+    finally:
+        h.end()
         h.close()
 
 
@@ -13525,6 +13548,7 @@ def main():
         (None, formatting, False, ("sqlserver",)),
         (None, footer_fits),
         (None, filter_servers),
+        (None, past_of_a_table),
         (None, filter_files),
         (None, writing_from_the_editor),
         (None, refusing),

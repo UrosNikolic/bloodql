@@ -1,5 +1,7 @@
 """Asks a file of DuckDB directly, through the same library the program uses, so a test does not have to believe the program about itself."""
 import ctypes
+import fcntl
+import glob
 import hashlib
 import os
 import re
@@ -38,6 +40,17 @@ def fetch():
             return hashlib.file_digest(f, "sha256").hexdigest() == checksum
 
     os.makedirs(FOLDER, exist_ok=True)
+    # Files that tests of earlier runs made.
+    for old in glob.glob(os.path.join(os.path.dirname(FOLDER), "duck-*")):
+        if os.path.isfile(old) and time.time() - os.path.getmtime(old) > 6 * 3600:
+            os.remove(old)
+    with open(os.path.join(FOLDER, "lock"), "w") as lock:
+        # Several tools start at once, and only one of them fetches.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bring(right, version, name, size)
+
+
+def bring(right, version, name, size):
     if not right():
         address = f"https://github.com/duckdb/duckdb/releases/download/v{version}/duckdb-shared-libs-{name}.tar.gz"
         with urllib.request.urlopen(address, timeout=60) as r, open(ARCHIVE, "wb") as f:

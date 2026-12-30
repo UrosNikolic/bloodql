@@ -480,12 +480,12 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     static const char *const starts[] = { "select", "distinct", "all", "returning", "output", NULL };
     static const char *const elsewhere[] = { "where", "on", "having", "order", "group", "limit", "window", "using", "qualify", "prewhere", "offset", "fetch", "values", "sample", NULL };
     static const char *const sets[] = { "union", "intersect", "except", "minus", NULL };
-    static const char *const bodies[] = { "function", "procedure", "trigger", "view", "rule", "event", "policy", "dictionary", "statistics", NULL };
+    static const char *const bodies[] = { "function", "procedure", "trigger", "view", "rule", "event", "package", "policy", "dictionary", "statistics", NULL };
     // What keeps the statements of others, or pieces of the values.
     static const char *const sources[] = { "pg_stats", "pg_statistic", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic_ext_data", "pg_stat_activity",
-        "pg_stat_statements", "pg_stat_monitor", "pg_prepared_statements", "pg_cursors", "column_statistics", "processlist", "x$processlist", "x$session", "processes",
+        "pg_stat_statements", "pg_stat_monitor", "pg_prepared_statements", "pg_cursors", "column_statistics", "column_stats", "processlist", "x$processlist", "x$session", "processes",
         "query_log*", "query_thread_log*", "query_views_log*", "text_log*", "query_cache", "asynchronous_insert*", "opentelemetry_span_log*",
-        "general_log", "slow_log", "innodb_trx", "data_locks", "prepared_statements_instances", "user_variables_by_thread", "processlist_info", "events_statements_*",
+        "general_log", "slow_log", "innodb_trx", "innodb_locks", "data_locks", "prepared_statements_instances", "user_variables_by_thread", "processlist_info", "events_statements_*",
         "sqlite_stat3", "sqlite_stat4", "sqlite_dbpage", "sqlite_stmt", NULL };
     static const char *const calls[] = { "table_to_xml*", "schema_to_xml*", "database_to_xml*", "cursor_to_xml*", "query_to_xml*", "dictget*", "columns", "mergetree*", "untuple", "currentof",
         "ts_stat", "ts_rewrite", "crosstab*", "connectby", "xpath_table", "pg_stat_get_activity", "pg_stat_get_backend_activity", "pg_logical_slot_*", "get_raw_page*", "heap_page_item*", "bt_page_*",
@@ -553,6 +553,8 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
             if (looks && is(&t[i], "warnings")) why = SHOW_FIRST;
             // A variable or a file forgets where a value came from.
             if (is(&t[i], "into") && (sign(&t[i + 1], '@') || is(&t[i + 1], "outfile") || is(&t[i + 1], "dumpfile"))) why = SHOW_FIRST;
+            // A block has variables of its own.
+            if (is(&t[i], "not") && is(&t[i + 1], "atomic")) why = SHOW_FIRST;
             // The last deadlock with its statements, and the threads with what they run.
             if (is(&t[i], "engine") && is(&t[i + 2], "status")) why = SHOW_FIRST;
             static const char *const inside[] = { "performance_schema", "mysql", "sys", NULL }, *const others[] = { "threads", "session", NULL };
@@ -573,6 +575,10 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     bool stops = engine == 'r' && first + 5 < n && is(&t[first], "call") && called(&t[first + 1], "system") && called(&t[first + 3], "runtime") && called(&t[first + 5], "kill_query");
     if (engine == 'c') for (size_t i = 2; i + 1 < n && !why; i++) if (is(&t[i], "format") && is_name(&t[i + 1]) && (i + 2 == n || sign(&t[i + 2], ';') || is(&t[i + 2], "settings"))) why = SHOW_FIRST;
     if (is(&t[first], "do") || is(&t[first], "prepare") || is(&t[first], "execute") || (is(&t[first], "call") && !stops) || is(&t[first], "handler") || is(&t[first], "declare")) why = SHOW_FIRST;
+    // MariaDB runs these without a procedure around them, also with a label in front. The rest is what others ran, with its values.
+    static const char *const blocks[] = { "if", "case", "while", "for", "loop", "repeat", NULL };
+    if (engine == 'm' && first + 1 < n && (any(&t[first], blocks) || sign(&t[first + 1], ':'))) why = SHOW_FIRST;
+    if (engine == 'm' && first + 1 < n && is(&t[first], "show") && (is(&t[first + 1], "explain") || is(&t[first + 1], "analyze") || is(&t[first + 1], "binlog") || is(&t[first + 1], "relaylog"))) why = SHOW_FIRST;
 
     uint8_t *state = calloc(n + 2, 1);
     // Whether a SELECT began there that has no FROM yet.

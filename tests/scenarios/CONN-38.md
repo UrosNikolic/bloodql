@@ -4,6 +4,6 @@
 
 **Expected.** The app opens and stays open. Every connection works, and certificates are checked as always.
 
-**Why it exists.** On openSUSE Leap 16 the app ended right after it started (#175). The settings there are written for the system's own OpenSSL, and left the one in the app without any cipher.
+**Why it exists.** On somebody's openSUSE Leap 16 the app ended right after it started, and stayed open without the settings of the system's OpenSSL (#175). Settings that turn on only what the app does not have leave it without any cipher, and end it the same way. A fresh Leap 16 has no such settings.
 
 **Checked by.** `python3 -B tools/private.py trust`, which runs every test of certificates beside such settings.

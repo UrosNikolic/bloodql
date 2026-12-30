@@ -35,6 +35,7 @@ SYSTEMS = {
     "debian:13": (DEB, DEB_OUT, "file"),
     "fedora:42": (RPM, RPM_OUT, "file"),
     "fedora:latest": (RPM, RPM_OUT, "file"),
+    "opensuse/leap:16.0": (ZYPP, ZYPP_OUT, "file"),
     "opensuse/tumbleweed": (ZYPP, ZYPP_OUT, "file"),
     "archlinux:latest": (PACMAN, PACMAN_OUT, "manager"),
 }
@@ -50,6 +51,12 @@ grep -q '^Exec=bloodql %u$' /usr/share/applications/bloodql.desktop || { echo "T
 asked='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
 answer="$(echo "$asked" | HOME=/tmp/home timeout 10 bloodql mcp 2>&1 | head -1)"
 case "$answer" in *'"serverInfo"'*) ;; *) echo "An agent hears $answer"; exit 1 ;; esac
+# One encrypted line, beside the OpenSSL settings of the system and beside ones that leave it nothing to work with.
+mkdir -p /tmp/far/queries; echo 'select 1' >/tmp/far/queries/one.sql
+printf '[[connection]]\nid = "far"\nname = "far"\nengine = "clickhouse"\nlabel = "local"\nterminal = true\nhost = "bloodql.com"\nport = "443"\nuser = "nobody"\nencryption = "required"\n' >/tmp/far/connections.toml
+printf 'openssl_conf = a\n[a]\nproviders = b\n[b]\nelsewhere = c\n[c]\nactivate = 1\n' >/tmp/other.cnf
+line() { said_there="$(BLOODQL_HOME=/tmp/far timeout 30 bloodql query one --on far 2>&1 </dev/null)"; case "$said_there" in *"did not answer the way ClickHouse does"*) ;; *) echo "An encrypted line says $said_there"; exit 1 ;; esac; }
+line; export OPENSSL_CONF=/tmp/other.cnf; line; unset OPENSSL_CONF
 """
 GONE = """
 for f in /usr/lib/bloodql /usr/bin/bloodql /usr/share/applications/bloodql.desktop /usr/share/icons/hicolor/512x512/apps/bloodql.png /usr/share/metainfo/io.github.urosnikolic.bloodql.metainfo.xml; do [ ! -e "$f" ] || { echo "$f is still there"; exit 1; }; done

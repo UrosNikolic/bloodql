@@ -1,0 +1,195 @@
+/// Reads the plans of DuckDB, which come as JSON with the same steps whether the statement ran or not.
+namespace bloodql.explain
+
+/// A step says what it is in capitals, and a few names say little to a person.
+priv const DUCK_NAMES: [(str, str); 18] = [("SEQ_SCAN", "Scan"), ("HASH_GROUP_BY", "Group"), ("PERFECT_HASH_GROUP_BY", "Group"), ("PARTITIONED_AGGREGATE", "Group"), ("UNGROUPED_AGGREGATE", "Aggregate"), ("SIMPLE_AGGREGATE", "Aggregate"), ("ORDER_BY", "Sort"), ("TOP_N", "Top rows"),
+    ("STREAMING_LIMIT", "Limit"), ("LIMIT_PERCENT", "Limit"), ("STREAMING_WINDOW", "Window"), ("PROJECTION", "Work out"), ("CROSS_PRODUCT", "Cross join"), ("COLUMN_DATA_SCAN", "Rows at hand"), ("DUMMY_SCAN", "One empty row"), ("REC_CTE", "Recursive CTE"), ("REC_CTE_SCAN", "Recursive CTE scan"), ("BATCH_INSERT", "Insert")]
+
+priv fn duck_name(raw: str) -> str {
+    let name = std.text.trim(raw).clone()
+    for (known, said) in DUCK_NAMES { if known == name { return said.clone() } }
+    let low = std.text.replace(std.text.lower(name), "_", " ")
+    if low.len() == 0 { return "Step" }
+    let out = "${std.text.upper(low[0..1])}${low[1..low.len()]}"
+    std.text.replace(std.text.replace(out, "Cte", "CTE"), "cte", "CTE")
+}
+
+pub fn duck(mut p: Plan, text: str) fails { std.json.Bad } {
+    let top = std.json.Cursor.new(std.bytes.of_str(text))
+    let list = if top.kind()? == .Array { top.clone() } else {
+        p.measured = true
+        if top.opt_field("query")? is .Some(q) {
+            if q.opt_f64("total_time")? is .Some(s) { p.total = .Some(s * 1000.0) }
+            // The steps count the work of every thread, which is more than the clock says.
+            if q.opt_f64("cpu_time")? is .Some(s) { p.threads = .Some(s * 1000.0) }
+        }
+        let before = 0.0f64
+        for part in ["parser", "planner", "optimizer", "physical_planner"] { if top.opt_field(part)? is .Some(x) { before += x.opt_f64("total_time")? ?? 0.0 } }
+        p.planning = .Some(before * 1000.0)
+        top.field("operator")?.clone()
+    }
+    while list.next_elem()? is .Some(one) { duck_step(mut p, one, 0)? }
+    for i in 0..p.steps.len() { let k = p.steps.len() - 1 - i; if p.steps[k].own is .Some(own) { p.steps[k].ms = .Some(taken(p, k) + own) } }
+}
+
+/// What a step works on, and what else it said.
+priv fn duck_step(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let raw = c.str_or("name", "")?
+    let s = Step { depth, name: duck_name(raw) }
+    let own = c.opt_f64("timing")?
+    // The two around everything are the plan itself.
+    let around = raw == "RESULT_COLLECTOR" || raw == "EXPLAIN_ANALYZE" || raw == "EXECUTE"
+    let said: Vec<(str, str)> = []
+    if c.opt_field("extra_info")? is .Some(info) {
+        let i = info.clone()
+        while i.next_field()? is .Some(f) { said.push((f.key_str()?, said_of(f.value)?)) }
+    }
+    let (kind, columns) = ("", "")
+    for (key, value) in said {
+        match key {
+            "Estimated Cardinality" => s.guess = (try std.num.parse_f64(value)).ok()
+            "Table" => { let parts = pieces(value, "."); s.table = unquoted(parts[parts.len() - 1]); s.about = s.table.clone() }
+            "Type" => kind = value.clone()
+            "Projections" => columns = value.clone()
+            "Groups" | "Order By" | "Conditions" | "CTE Name" | "Expression" | "Function" => { if s.about == "" { s.about = value.clone() } else { s.notes.push((key.clone(), value.clone())) } }
+            "Table Index" | "CTE Index" => ()
+            "Join Type" => s.name = "${s.name}, ${std.text.lower(value)}"
+            "Execution Mode" => ()
+            _ => if value != "" { s.notes.push((key.clone(), value.clone())) }
+        }
+    }
+    if kind == "Index Scan" { s.name = "Index scan" }
+    // It packs columns before a step that remembers them and unpacks them afterwards, which is nobody's business.
+    let packing = raw == "PROJECTION" && (std.text.contains(columns, "__internal_") || only_places(columns))
+    if s.table != "" { if columns != "" { s.notes.push(("Columns", columns.clone())) } } else if columns != "" && s.about == "" { s.about = columns.clone() }
+    if p.measured {
+        s.rows = c.opt_f64("intermediate_rows")?
+        s.own = .Some((own ?? 0.0) * 1000.0)
+        if c.opt_f64("rows_scanned")? is .Some(n) {
+            s.through = .Some(n)
+            s.notes.push(("Read", rows_text(n)))
+            let (some, all) = (c.opt_f64("row_groups_scanned")? ?? 0.0, c.opt_f64("total_row_groups_to_scan")? ?? 0.0)
+            if all > 0.0 && kind != "Index Scan" { s.notes.push(("Row groups", "${many(some)} of ${many(all)}")) }
+        }
+    }
+    let next = if around || packing { depth } else { p.steps.push(move s); depth + 1 }
+    if c.opt_field("children")? is .Some(below) { while below.next_elem()? is .Some(one) { duck_step(mut p, one, next)? } }
+}
+
+/// Whether these are only columns of the step below, by their place or their name, so nothing is worked out.
+priv fn only_places(columns: str) -> bool {
+    if columns == "" { return false }
+    for one in std.text.split(columns, ", ") { if !std.text.starts_with(one, "#") && !std.text.starts_with(one, "CAST(#") && !(is_plain(one) && !(one.byte(0) >= '0' && one.byte(0) <= '9')) { return false } }
+    true
+}
+
+/// What each step does.
+priv fn duck_step_words(s: Step) -> str {
+    let (name, way) = (s.name.clone(), "")
+    if (try std.text.find(name, ", ")).ok() is .Some(at) { way = name[at + 2..name.len()].clone(); name = name[0..at].clone() }
+    let table = table_of(s)
+    let what = match name {
+        "Scan" => "Reads the columns it needs of $table, many rows at a time and on several threads. Groups of rows that cannot fit are skipped."
+        "Index scan" => "Goes straight to the rows of $table that an index points to."
+        "Filter" => "Keeps the rows that fit."
+        "Work out" => "Works out values from each row."
+        "Hash join" => "Puts the rows of the second step into a table in memory, then looks up each row of the first."
+        "Perfect hash join" => "Puts the rows of the second step into a list by their number, then looks up each row of the first."
+        "Merge join" | "Piecewise merge join" => "Sorts both sides and walks through them at the same time."
+        "Ie join" => "Sorts both sides by two conditions and pairs what lies between them."
+        "Asof join" => "Pairs each row with the closest one before or after it."
+        "Nested loop join" | "Blockwise nl join" => "Compares every row of the first step with every row of the second."
+        "Cross join" | "Positional join" => if name == "Cross join" { "Pairs every row of the first step with every row of the second." } else { "Pairs the first row with the first, the second with the second, and so on." }
+        "Left delim join" | "Right delim join" | "Delim join" => "Runs an inner query once for every different value of the outer one, and not once for every row."
+        "Delim scan" => "Gives the different values that the inner query runs for."
+        "Group" => "Groups the rows with a table in memory that has one entry for each group."
+        "Aggregate" => "Works out one result from all rows, such as a count or a sum."
+        "Sort" => "Puts the rows in order. It has to read them all before it gives the first."
+        "Top rows" => "Reads every row and only remembers the first ones in order."
+        "Limit" => "Stops as soon as there are enough rows."
+        "Limited distinct" => "Stops as soon as there are enough different rows."
+        "Window" => "Works out window functions, which look at the rows around each row."
+        "Unnest" => "Makes a row of every element of a list."
+        "Union" => "Gives the rows of both steps, one after the other."
+        "CTE" => "Works out a with part once and keeps its rows."
+        "CTE scan" => "Reads what a with part worked out before."
+        "Recursive CTE" => "Repeats the second step with the rows that the last round found, until there are none."
+        "Recursive CTE scan" => "Reads the rows that the last round of a recursive query found."
+        "Rows at hand" => "Takes its rows from a list in memory."
+        "One empty row" => "A row without columns, for values that need no table."
+        "Empty result" => "Nothing can fit, so nothing is read."
+        "Read csv" | "Read csv auto" => "Reads a CSV file on several threads."
+        "Read parquet" | "Parquet scan" => "Reads the columns it needs of a Parquet file, and skips groups of rows that cannot fit."
+        "Read json" | "Read json auto" => "Reads a JSON file on several threads."
+        "Reservoir sample" | "Streaming sample" => "Takes a random part of the rows."
+        "Pivot" => "Turns rows into columns."
+        "Insert" => "Writes the new rows."
+        "Update" => "Writes the changed columns."
+        "Delete" => "Marks the rows as deleted."
+        "Merge into" => "Inserts, changes or deletes each row, whichever fits."
+        _ => ""
+    }
+    let ends = match way { "semi" => " Only rows with a partner are kept, each once.", "anti" => " Only rows without a partner are kept.", "left" => " Rows of the first step without a partner are kept.", "right" => " Rows of the second step without a partner are kept.", "outer" | "full" => " Rows without a partner are kept on both sides.", "mark" => " It marks which rows have a partner.", "single" => " There may be one partner at most.", _ => "" }
+    if what == "" { "" } else { "$what$ends" }
+}
+
+/// DuckDB skips groups of rows by the smallest and the largest value in them, and uses an index for one thing only.
+priv fn duck_findings(mut w: Work, p: Plan) {
+    for i in 0..p.steps.len() {
+        let s: view Step = p.steps[i]
+        let part = part_of(p, i)
+        if std.text.starts_with(s.name, "Cross join") || std.text.starts_with(s.name, "Nested loop join") || std.text.starts_with(s.name, "Blockwise nl join") {
+            let sides: Vec<u64> = []
+            let k = i + 1
+            while k < p.steps.len() && p.steps[k].depth > s.depth { if p.steps[k].depth == s.depth + 1 { sides.push(k) }; k += 1 }
+            if sides.len() != 2 { continue }
+            let (left, right) = (p.steps[sides[0]].rows ?? 0.0, p.steps[sides[1]].rows ?? 0.0)
+            if left > 1.0 && right > 1.0 && left * right >= 1_000_000.0 { w.out.push(Finding { step: i, title: "Compares every row with every other", why: "${rows_text(left)} on one side and ${rows_text(right)} on the other make ${rows_text(left * right)} pairs.", help: "A join on two columns that are equal looks each row up instead.", part: std.f64.max(part, 0.3) }) }
+            continue
+        }
+        if s.name != "Scan" || s.table == "" { continue }
+        let (came, kept) = (s.through ?? 0.0, s.rows ?? 0.0)
+        if came < 1_000_000.0 || kept * 50.0 > came || part < 0.05 { continue }
+        let filter = note(s, "filters")
+        if filter == "" { continue }
+        let on = named_as(w.tables, s.table) ?? Named { alias: s.table.clone(), table: s.table.clone(), path: bloodql.complete.written(.DuckDb, s.table) }
+        let all = clauses(filter, on.alias, on.table)
+        let title = "Reads ${rows_text(came)} of ${on.table} to keep ${many(kept)}"
+        if all.len() == 1 && all[0].how == .Same && all[0].column != "" && kept <= 2000.0 {
+            let column = all[0].column.clone()
+            w.out.push(Finding { step: i, title, why: "The rows that fit lie all over the table, so nearly every group of rows is opened.", help: "An index on $column leads straight to them. DuckDB uses it when this is the only condition.", sql: make_index(.DuckDb, on.path, [column]), part })
+            continue
+        }
+        let column = ""
+        for c in all { if column == "" && c.column != "" && (c.how == .Same || c.how == .Range) { column = c.column.clone() } }
+        if column != "" {
+            w.out.push(Finding { step: i, title, why: "DuckDB knows the smallest and the largest $column in every group of rows, and skips the groups that cannot fit. Here they fit nearly everywhere, because the rows are not in this order.", help: "Write the table in the order of $column, with create table … as select … order by $column, and most groups are skipped.", part })
+            continue
+        }
+        let work = ""
+        for c in all { if c.work != "" { work = c.work.clone() } }
+        w.out.push(Finding { step: i, title, why: if work != "" { "The condition asks about $work, which has to be worked out for every row." } else { "Nothing says where the rows are that fit, so all of them are read." }, help: if work != "" { "Compare the column itself, the way it is stored, and groups of rows that cannot fit are skipped." } else { "" }, part })
+    }
+}
+
+/// A file with every shape at once, the way DuckDB 2.0.1 wrote it.
+priv const DUCK_RAN: str = r##"{"query": {"cpu_time": 0.03, "total_time": 0.004}, "parser": {"total_time": 0.0001}, "planner": {"total_time": 0.0002}, "operator": [{"extra_info": {}, "intermediate_rows": 0, "name": "RESULT_COLLECTOR", "timing": 0.0, "children": [{"extra_info": {}, "intermediate_rows": 0, "name": "EXPLAIN_ANALYZE", "timing": 0.0, "children": [
+{"extra_info": {"Top": "5", "Order By": "n DESC", "Estimated Cardinality": "5"}, "intermediate_rows": 5, "name": "TOP_N", "timing": 0.001, "children": [{"extra_info": {"Projections": ["__internal_decompress_string(#0)", "#1"], "Estimated Cardinality": "92"}, "intermediate_rows": 100, "name": "PROJECTION", "timing": 0.0001, "children": [
+{"extra_info": {"Join Type": "INNER", "Conditions": "g = id", "Estimated Cardinality": "40816"}, "intermediate_rows": 18, "name": "HASH_JOIN", "timing": 0.002, "children": [
+{"extra_info": {"Table": "t.main.a", "Type": "Sequential Scan", "Projections": ["g", "note"], "Filters": "(customer = 5)", "Estimated Cardinality": "20"}, "intermediate_rows": 18, "name": "SEQ_SCAN", "row_groups_scanned": 78, "rows_scanned": 8189184, "timing": 0.0268, "total_row_groups_to_scan": 163, "type": "TABLE_SCAN"},
+{"extra_info": {"Table": "t.main.k", "Type": "Index Scan", "Projections": "id", "Filters": "(id = 5)", "Estimated Cardinality": "1"}, "intermediate_rows": 1, "name": "SEQ_SCAN", "row_groups_scanned": 0, "rows_scanned": 1, "timing": 0.0001, "total_row_groups_to_scan": 1, "type": "TABLE_SCAN"}]}]}]}]}]}]}"##
+
+test "DUCK-23 a plan of DuckDB says its steps in words, and only advises what helps there" {
+    let p = read(.DuckDb, ["explain_key", "explain_value"], [[.Some("analyzed_plan"), .Some(DUCK_RAN.clone())]]) catch { Unread { why } => { assert why == ""; return } }
+    let shape: Vec<str> = []
+    for s in p.steps { shape.push("${s.depth} ${s.name} ${s.about} ${many(s.rows ?? 0.0)} of ${many(s.guess ?? 0.0)}"); assert what_is(.DuckDb, s) != "" }
+    assert std.text.join(shape, "\n") == "0 Top rows n DESC 5 of 5\n1 Hash join, inner g = id 18 of 40,816\n2 Scan a 18 of 20\n2 Index scan k 1 of 1"
+    assert p.measured && p.total == .Some(4.0) && p.slowest == .Some(2)
+    let all = findings(.DuckDb, p, "select * from a join k on a.g = k.id where a.customer = 5")
+    assert all.len() == 1 && all[0].sql == "create index a_customer on a (customer)" && all[0].step == 2
+    // Two conditions at once, and DuckDB would leave the index alone.
+    let two = read(.DuckDb, ["k", "v"], [[.Some("p"), .Some(std.text.replace(DUCK_RAN.clone(), "(customer = 5)", "(customer = 5) AND (note = 'x')"))]]) catch { Unread { why } => { assert why == ""; return } }
+    let more = findings(.DuckDb, two, "select * from a join k on a.g = k.id where a.customer = 5 and note = 'x'")
+    assert more.len() == 1 && more[0].sql == "" && std.text.contains(more[0].help, "in the order of customer")
+    assert before("select 1", .DuckDb, true) == "explain (analyze, format json) " && before("from t", .DuckDb, false) == "explain (format json) " && before("delete from t", .DuckDb, true) == "explain (format json) "
+}

@@ -144,3 +144,51 @@ test "DUCK-22 a backup is an exact copy, and one that comes back leaves the old 
         assert wrong == ""
     }
 }
+
+priv fn duck_plan(session: u64, mode: bloodql.db.Mode, work: [str]) -> (Option<bloodql.explain.Plan>, str) needs { bloodql.db.Engines, std.sys.Clock } {
+    let list: Vec<bloodql.db.Statement> = []
+    for sql in work { list.push(bloodql.db.Statement.of(sql)) }
+    if !bloodql.db.run(session, 1, mode, 100, list) { return (.None, "busy") }
+    let done = bloodql.db.wait_for(session, 1, 60_000)
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0..done.rows { rows.push([bloodql.db.cell(done.handle, r, 0), bloodql.db.cell(done.handle, r, 1)]) }
+    bloodql.db.Engines.free(done.handle)
+    if done.status != .Ok { return (.None, done.failure.message.clone()) }
+    let p = bloodql.explain.read(.DuckDb, [], rows) catch { bloodql.explain.Unread { why } => return (.None, why.clone()) }
+    (.Some(p), "")
+}
+
+@tag("lab")
+test "DUCK-24 every kind of plan reads well, and an index is tried and taken back" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_house("plans")
+        let wrong = ""
+        for sql in ["create table visits as select range as id, hash(range) % 200000 as customer, range / 100 as day, 'word ' || (hash(range * 7) % 5000) as note from range(3000000)", "create table people as select range as id, 'n' || range as name from range(200000)", "create table few (id int primary key, v varchar)", "insert into few select range, 'x' from range(5000)"] { let (_, why) = duck_rows(s, .Whole, sql); if why != "" { wrong = "$wrong\n$why" } }
+        for sql in ["select * from visits where customer = 5", "from visits select day, count(*) group by all order by 2 desc limit 5", "select p.name, count(*) from visits v join people p on p.id = v.customer group by 1", "select * from few where id = 7",
+            "select *, row_number() over (partition by v order by id) from few", "with recursive t(n) as (select 1 union all select n + 1 from t where n < 10) select * from t", "select unnest([1, 2, 3])", "select * from few where id in (select customer from visits)", "select * from few f where v = (select max(name) from people p where p.id = f.id)",
+            "select * from few a, few b where a.id < b.id limit 3", "select * from few asof join people on few.id >= people.id", "values (1), (2)", "select distinct day from visits limit 3 offset 2", "select * from few union select * from few", "summarize few", "select 1 where false", "select * from people using sample 10 rows",
+            "update few set v = 'y' where id = 1", "delete from few where id = 1", "insert into few values (-1, 'x')"] {
+            for measure in [false, true] {
+                let (p, why) = duck_plan(s, bloodql.explain.mode(.DuckDb, 0, true), ["${bloodql.explain.before(sql, .DuckDb, measure)}$sql"])
+                if std.text.starts_with(sql, "values") && measure { if why != "DuckDB cannot measure this statement. Explain shows its plan." { wrong = "$wrong\nvalues $why" }; continue }
+                let .Some(found) = p else { wrong = "$wrong\n$sql: $why"; continue }
+                for step in found.steps { if bloodql.explain.what_is(.DuckDb, step) == "" { wrong = "$wrong\n$sql: nothing about ${step.name}" } }
+                if found.measured != (measure && !std.text.contains(sql, "few set") && !std.text.starts_with(sql, "delete") && !std.text.starts_with(sql, "insert")) { wrong = "$wrong\n$sql measured" }
+            }
+        }
+        if duck_one(s, "select count(*) from few") != "5000" { wrong = "$wrong\na change ran" }
+        let sql = "select * from visits where customer = 5"
+        let (p, why) = duck_plan(s, .Read, ["${bloodql.explain.before(sql, .DuckDb, true)}$sql"])
+        let .Some(slow) = p else { assert why == ""; return }
+        let tips = bloodql.explain.findings(.DuckDb, slow, sql)
+        if tips.len() != 1 || tips[0].sql != "create index visits_customer on visits (customer)" { wrong = "$wrong\n${tips.len()} tips ${if tips.len() > 0 { tips[0].sql.clone() } else { "" }}" } else {
+            let (with, no) = duck_plan(s, .Trial, trial_of(.DuckDb, tips[0].sql, sql))
+            let .Some(fast) = with else { assert no == ""; return }
+            if fast.steps[0].name != "Index scan" || bloodql.explain.findings(.DuckDb, fast, sql).len() != 0 { wrong = "$wrong\ntried ${fast.steps[0].name}" }
+            if duck_one(s, "select count(*) from duckdb_indexes() where index_name = 'visits_customer'") != "0" { wrong = "$wrong\nkept" }
+        }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

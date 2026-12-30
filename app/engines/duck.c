@@ -44,6 +44,7 @@ void duck_failure(Result *r, const char *why, const char *sql) {
     result_fail(r, BQL_ERROR, said);
     free(said);
     if (known) { free(r->code); r->code = copy_bytes((const uint8_t *)why, (size_t)(kind - why)); }
+    if (strstr(why, "in read-only mode")) { free(r->code); r->code = copy_text("reading"); }
     if (!line || !sql) return;
     // The number of the line, its text, and how far the sign stands from its start.
     char *after = NULL;
@@ -343,6 +344,21 @@ bool duck_one(Session *s, Request *q, const Statement *st, Result *r) {
     return ok;
 }
 
+// Whether this only asks how a change would run.
+static bool plans_change(const char *sql) {
+    size_t n;
+    const char *p = sql, *from = word(&p, &n);
+    if (!is_word(from, n, "explain")) return false;
+    // How the plan is written stands in brackets before the statement.
+    p = over_space(p, 'd');
+    if (*p == '(' && !(p = strchr(p, ')'))) return false;
+    if (*p == ')') p++;
+    from = word(&p, &n);
+    static const char *const changes[] = { "insert", "update", "delete", "merge", "create", "truncate" };
+    for (size_t i = 0; i < sizeof changes / sizeof *changes; i++) if (is_word(from, n, changes[i])) return true;
+    return false;
+}
+
 static void duck_run(Session *s, Request *q, Result *r) {
     Duck *d = s->conn;
     // It already ran, on this and on every other connection to the file.
@@ -350,9 +366,11 @@ static void duck_run(Session *s, Request *q, Result *r) {
     bool read = (q->flags & BQL_READ_ONLY) != 0, trial = (q->flags & BQL_TRIAL) != 0, hand = (q->flags & BQL_HAND) != 0;
     bool whole = !read && (q->flags & (BQL_ALL_OR_NOTHING | BQL_TRIAL));
     if (!hand && !read && s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
-    if (!duck_begin(d, !read ? DUCK_WRITES : s->agent ? DUCK_GUARDED : DUCK_READS, r)) return;
+    // DuckDB plans a change only where one could run. Nothing runs, and an agent never gets the file like that.
+    bool plan = read && trial && !s->agent && !s->open && q->statements == 1 && plans_change(q->list[0].sql);
+    if (!duck_begin(d, !read || plan ? DUCK_WRITES : s->agent ? DUCK_GUARDED : DUCK_READS, r)) return;
     bool ours = (read && !s->open) || whole;
-    bool ok = !ours || quiet(d, read ? "BEGIN TRANSACTION READ ONLY" : "BEGIN TRANSACTION", r);
+    bool ok = !ours || quiet(d, read && !plan ? "BEGIN TRANSACTION READ ONLY" : "BEGIN TRANSACTION", r);
     if (!ok) { duck_done(d); return; }
     if (!read) s->stage = 2;
     uint32_t i = 0;

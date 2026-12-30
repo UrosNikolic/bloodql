@@ -41,7 +41,10 @@ pub fn Step.place(s: Step) -> str {
     std.text.trim(out).clone()
 }
 
-pub struct Plan { steps: Vec<Step> = [], measured: bool = false, total: Option<f64> = .None, planning: Option<f64> = .None, slowest: Option<u64> = .None
+pub struct Plan { steps: Vec<Step> = [], measured: bool = false, total: Option<f64> = .None, planning: Option<f64> = .None
+    /// The work of all threads together, where the steps are measured that way and the total by the clock.
+    threads: Option<f64> = .None
+    slowest: Option<u64> = .None
     /// What ran beside the steps, such as triggers, with its milliseconds and how often.
     extras: Vec<(str, f64, f64)> = []
     /// The settings of the planner that differ from how Postgres comes.
@@ -80,30 +83,36 @@ pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool, server: u64 = 0) -
         .MySql => if first != "select" && first != "with" && first != "table" && first != "values" { "explain " } else if measure { "explain analyze " } else { "explain format=tree " }
         .ClickHouse => if measure { "explain analyze " } else { "explain json = 1, indexes = 1 " }
         .Trino => if measure { "explain analyze " } else { "explain (type distributed, format json) " }
+        // A change is only planned and never run.
+        .DuckDb => if measure && !changes_rows(first) { "explain (analyze, format json) " } else { "explain (format json) " }
         _ => "explain query plan "
     }
     text.clone()
 }
 
-/// How a plan is asked for. MariaDB plans a change only outside of a transaction that reads, so where changes are allowed
+priv fn changes_rows(first: str) -> bool { for one in ["insert", "update", "delete", "merge", "create", "copy", "truncate"] { if one == first { return true } }; false }
+
+/// How a plan is asked for. MariaDB and DuckDB plan a change only outside of a transaction that reads, so where changes are allowed
 /// everything is taken back afterwards instead.
-pub fn mode(server: u64, changes: bool) -> bloodql.db.Mode { if changes && bloodql.catalog.maria(server) { .Look } else { .Read } }
+pub fn mode(kind: bloodql.db.Kind, server: u64, changes: bool) -> bloodql.db.Mode { if changes && (kind == .DuckDb || bloodql.catalog.maria(server)) { .Look } else { .Read } }
 
 /// Whether this server refuses to plan the statement here.
 pub fn unplannable(sql: str, kind: bloodql.db.Kind, server: u64, changes: bool) -> bool {
-    if changes || kind != .MySql || !bloodql.catalog.maria(server) { return false }
+    if changes || kind != .DuckDb && (kind != .MySql || !bloodql.catalog.maria(server)) { return false }
     let first = first_word(sql, kind)
-    first == "update" || first == "delete" || first == "insert" || first == "replace"
+    first == "merge" && kind == .DuckDb || first == "update" || first == "delete" || first == "insert" || first == "replace"
 }
 
-/// Why there is no plan for a change where MariaDB may only read.
-pub const MARIA_READS_ONLY: str = "MariaDB plans a change only where changes are allowed, and here it may only read. Explain a select with the same condition instead, which finds its rows the same way."
+/// Why there is no plan for a change where MariaDB or DuckDB may only read.
+pub fn reads_only(kind: bloodql.db.Kind) -> str { "${if kind == .DuckDb { "DuckDB" } else { "MariaDB" }} plans a change only where changes are allowed, and here it may only read. Explain a select with the same condition instead, which finds its rows the same way." }
 
 /// The steps out of the rows that came back.
 pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Plan fails { Unread } {
     if rows.len() == 0 { fail Unread { why: "The database gave no plan." } }
     let all = ""
-    for r in rows { if r.len() > 0 { if r[0] is .Some(x) { all.push(x); all.push("\n") } } }
+    // DuckDB says first which kind of plan it is.
+    let from = if kind == .DuckDb { 1u64 } else { 0 }
+    for r in rows { if r.len() > from { if r[from] is .Some(x) { all.push(x); all.push("\n") } } }
     let p = Plan {}
     match kind {
         .Postgres => postgres(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } }
@@ -111,6 +120,8 @@ pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Pl
         .ClickHouse => if std.text.starts_with(std.text.trim(all), "[") || std.text.starts_with(std.text.trim(all), "{") { clickhouse(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { clickhouse_text(mut p, all) }
         .SqlServer => sqlserver(mut p, all)
         .Trino => if std.text.starts_with(std.text.trim(all), "{") { trino(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { trino_text(mut p, all) }
+        // It cannot time every kind of statement and then says only this.
+        .DuckDb => if std.text.contains(all, "\"result\": \"error\"") && !std.text.contains(all, "\"operator\"") { fail Unread { why: "DuckDB cannot measure this statement. Explain shows its plan." } } else { duck(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } }
         _ => sqlite(mut p, rows)
     }
     if p.steps.len() == 0 { fail Unread { why: "The database gave no plan." } }

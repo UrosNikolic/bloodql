@@ -19,7 +19,7 @@ A new command goes into the first table when it does something. The second table
 | `search_schema` | Search OpenFound Hunt |
 | `find_value` | Sweep |
 | `arrange_columns` `list_formats` `save_format` | Columns ShowAs FormatNew |
-| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField FollowId LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
+| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField FollowId LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain Past |
 | `explain_query` | PlanAdvice TurnPlan CopyPlan CopyWrong TryFix StopTrial OpenFix UseFix CopyFix |
 | `export_rows` | SendOpen SendColumn SendGo Copy CopyNamed CopyAs CopyField CopyRow CopyLines ReadCopy |
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |

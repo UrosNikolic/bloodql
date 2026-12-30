@@ -17,7 +17,7 @@ REPORT = os.path.join(ROOT, "build", "regression")
 ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RING-04", "RENEW-19", "RENEW-24", "INSTALL-01", "INSTALL-02", "INSTALL-03", "INSTALL-05", "INSTALL-06"}
 # These run once for every version of SQL Server in the lab.
 SQLSERVER = ("app/sqlserver_tests.blood", "app/sqlserver_catalog_tests.blood", "app/sqlserver_safety_tests.blood", "app/tsql_tests.blood")
-ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
+ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood", "app/server_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 

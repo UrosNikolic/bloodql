@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQL Server, SQLite, ClickHouse, Convex and Trino. Count Starcula, a small red star drop with fangs, floats over a city at night.">
+    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, ClickHouse, Convex and Trino. Count Starcula, a small red star drop with fangs, floats over a city at night.">
   </picture>
 </p>
 
@@ -189,6 +189,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
 - **PostgreSQL 9.4 to 19**, so the server from 2014 opens like the one you set up this morning
 - **[SQL Server](docs/SETUP.md#sql-server)** with no driver to install. Sign in with a login, a Windows account, Kerberos or Microsoft Entra, see which index a slow query wants, and pull in a million rows in about two seconds
+- **[MariaDB](docs/SETUP.md#mariadb)** as itself, not as an old MySQL. Go back to how a table looked last week, edit vectors as numbers, sign in with ed25519 or PARSEC, and get slow queries fixed from its own plans
 - **[Convex](docs/SETUP.md#convex)** with real SQL and joins on your documents. Rows change live while your app writes, `ctx.db` queries and your own functions run right in the editor, and logs, cron jobs, files, variables and backups are all in the same window
 - **[Trino](docs/SETUP.md#trino)** with every catalog in one window. Join a lake with PostgreSQL in one query, edit Iceberg rows in the grid, tidy up small files with a press, and sign in through your company's own page
 - **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does

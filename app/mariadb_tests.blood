@@ -253,3 +253,45 @@ test "MARIA-15 no word that a server keeps for itself is written without quotes"
     }
     assert wrong == ""
 }
+
+@tag("lab")
+test "MARIA-17 the past of a table is one press away, whatever its columns are called" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        for (kind, target, password) in [(bloodql.db.Kind.MySql, "56306", "lab-only"), (.MySql, "56314", "lab-only"), (.MySql, "56331", "lab-only"), (.SqlServer, "56619", "Lab-only-1")] {
+            let s = if kind == .MySql { on_mysql(target, "shop") } else { bloodql.db.Engines.open(12, "host='127.0.0.1' port='$target' dbname='bloodql_test' user='sa' sslmode='require'", password, "", "", "") }
+            defer bloodql.db.Engines.close(s)
+            let tables: Vec<(str, str)> = if kind == .MySql { [("past_plain", "(id int primary key, v int) with system versioning"), ("past `own", "(id int primary key, v int, since timestamp(6) generated always as row start, `un til` timestamp(6) generated always as row end, period for system_time (since, `un til`)) with system versioning"), ("past_shy", "(id int primary key, v int, since timestamp(6) generated always as row start invisible, until timestamp(6) generated always as row end invisible, period for system_time (since, until)) with system versioning")] } else { [("past_own", "(id int primary key, v int, since datetime2 generated always as row start hidden not null, [un til] datetime2 generated always as row end not null, period for system_time (since, [un til])) with (system_versioning = on)")] }
+            for (name, body) in tables {
+                let path = "${if kind == .SqlServer { "dbo." } else { "" }}${name_in(kind, name)}"
+                if kind == .SqlServer { bloodql.db.Engines.free(did(s, .Plain, [bloodql.db.Statement.of("if object_id('dbo.past_own') is not null begin alter table dbo.past_own set (system_versioning = off); declare @old nvarchar(300) = (select top 1 name from sys.tables where name like 'MSSQL_TemporalHistoryFor%' and schema_id = 1); drop table dbo.past_own; end")]).handle) } else { bloodql.db.Engines.free(did(s, .Plain, [bloodql.db.Statement.of("drop table if exists $path")]).handle) }
+                let made = did(s, .Plain, [bloodql.db.Statement.of("create table $path $body"), bloodql.db.Statement.of("insert into $path (id, v) values (1, 1), (2, 5)"), bloodql.db.Statement.of("update $path set v = 2 where id = 1")])
+                assert "$target $name ${made.failure.message}" == "$target $name "
+                bloodql.db.Engines.free(made.handle)
+                let listed = did(s, .Read, [bloodql.db.Statement.ours(contents_sql(kind))])
+                let has = contents(listed.handle, listed.rows)
+                bloodql.db.Engines.free(listed.handle)
+                let script = ""
+                for o in has.objects {
+                    if o.name != name || o.schema != (if kind == .SqlServer { "dbo" } else { "shop" }) { continue }
+                    assert kind == .SqlServer || o.kind == "table with history"
+                    let inside = did(s, .Read, [inside_statement(kind, o, .Own)])
+                    let list = facts(inside.handle, inside.rows)
+                    bloodql.db.Engines.free(inside.handle)
+                    if script_statement(kind, o, has.server) is .Some(more) { let r = did(s, .Read, [more.clone()]); add_script(mut list, r); bloodql.db.Engines.free(r.handle) }
+                    for f in list { if f.section == "Definition" { script = f.value.clone() } }
+                }
+                assert "$target $name ${bloodql.changes.keeps_past(kind, script)}" == "$target $name true"
+                let sql = bloodql.changes.past_sql(kind, path, script)
+                let pieces = bloodql.editor.statements(sql)
+                let first = did(s, .Read, [bloodql.db.Statement.of(sql[pieces[0].from..pieces[0].to].clone())])
+                assert "$target $name ${first.failure.message} ${first.rows}" == "$target $name  3"
+                // The newest one stands first, and both times are there.
+                let names = ""
+                for c in first.columns { names.push("${c.name} ") }
+                assert "$target $name ${first.columns.len()} $names" == "$target $name 4 ${if name == "past_plain" { "id v row_start row_end " } else if name == "past_shy" { "id v since until " } else if kind == .SqlServer { "id v un til since " } else { "id v since un til " }}"
+                assert bloodql.db.cell(first.handle, 0, 1) == .Some("2")
+                bloodql.db.Engines.free(first.handle)
+            }
+        }
+    }
+}

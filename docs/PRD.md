@@ -2,7 +2,7 @@
 
 ## What this is
 
-BloodQL is a desktop database client for PostgreSQL, MySQL, SQL Server, SQLite, ClickHouse, Cloudflare D1, Convex and Trino, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
+BloodQL is a desktop database client for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, ClickHouse, Cloudflare D1, Convex and Trino, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
 
 BloodQL is open source under the MIT licence.
 
@@ -82,10 +82,10 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| C1 | Connect to PostgreSQL 9.4 and later, MySQL 8.0 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
+| C1 | Connect to PostgreSQL 9.4 and later, MySQL 8.0 and later, MariaDB 10.6 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
 | C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
 | C1b | Connect to SQL Server 2019 and later with a login, a Windows account, a Kerberos ticket or a Microsoft Entra token. | The MSSQL scenarios pass on 2019, 2022 and 2025, and on one that only takes strict encryption. |
-| C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
+| C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `mariadb://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
 | C3 | A full form with Server, SSH, Certificates and Network. | Every field in a link can also be set by hand. |
 | C4 | Test shows each step, which are network, SSH, encryption, sign in and server version. | A failure names the step, the cause and one thing to try. |
 | C5 | Connections have a name, a label such as Production, a colour and a folder. | The label is visible on every tab and in every save window. |
@@ -120,7 +120,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C22 | Certificate details and expiry are shown in the test. The app warns 14 days before a client certificate expires. |
 | C23 | Passwords, passphrases and tokens go to macOS Keychain or the Secret Service on Linux. Without a keyring the app asks each time. |
 | C24 | A password can come from a command, which covers 1Password, Bitwarden, Vault, AWS IAM and similar short-lived credentials. It runs again when the password expires. |
-| C25 | PostgreSQL sign in with SCRAM, MD5, client certificate, GSSAPI and `.pgpass`. MySQL with `caching_sha2_password`, `mysql_native_password` and client certificate. ClickHouse with password, client certificate, SSH key and access token. |
+| C25 | PostgreSQL sign in with SCRAM, MD5, client certificate, GSSAPI and `.pgpass`. MySQL with `caching_sha2_password`, `mysql_native_password` and client certificate. MariaDB with these, `ed25519`, `parsec` and PAM. ClickHouse with password, client certificate, SSH key and access token. |
 
 ## Safety levels
 
@@ -449,7 +449,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | I3 | Export a table, a selection or a result as CSV, TSV, JSON, JSON lines, Parquet, Excel, Markdown or SQL. | 10 million rows export without memory growing. |
 | I4 | Copy a table between connections, including between engines, with a type mapping you can change. | PostgreSQL to ClickHouse and SQLite to PostgreSQL are both tested. |
 | I4a | Copy several tables or a whole database to another connection, in the order in which they refer to each other. | Rows, keys, indexes and links are all there afterwards, and the counts agree. |
-| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, SQLite's own backup, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
+| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, `mariadb-dump`, SQLite's own backup, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
 | I6 | Long jobs show progress, can be cancelled, and keep running when you switch tabs. | A notification says when they finish. |
 | I7 | An import can update the rows whose key is already there, or leave them alone. | The review says beforehand how many are new and how many change. |
 
@@ -520,7 +520,7 @@ A project folder can live in a git repository, which is how a team shares querie
 | Processes | One app process, plus short-lived helpers for SSH, proxies, schedules and MCP | Low memory, and a crash in a helper does not close the app |
 | Work off the main thread | Each database session has its own task. The interface thread never waits for a network or a disk | Meets S5 and S6 |
 | PostgreSQL | Blood's `pkg/pg`, extended | Already has the protocol, SCRAM, COPY and notifications |
-| MySQL | Our own client for its protocol | Blood's `sql` package knows the MySQL dialect but has no way to connect |
+| MySQL and MariaDB | Our own client for their protocol | Blood's `sql` package knows the MySQL dialect but has no way to connect |
 | SQLite | The official SQLite library | Blood's own version cannot do recursive queries, right joins or some writes, and user files must be safe |
 | ClickHouse | Our own client over HTTP, with its binary format and compression | No Blood client exists |
 | SSH | The system OpenSSH | No Blood package exists, and this respects existing setups |
@@ -593,7 +593,7 @@ When you say **run the regression test**, an agent starts the databases, runs ev
 
 ### Scenarios for every engine
 
-Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, on Cloudflare D1, on Convex and on Trino, where it applies.
+Each of these runs on every supported version of PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and ClickHouse, on Cloudflare D1, on Convex and on Trino, where it applies.
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
@@ -659,6 +659,29 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, 
 | MY-05 | Instant, in-place and copying table changes on 10 million rows | The review names the right one each time |
 | MY-06 | A table without transactions | Marked, and the review says there is no undo |
 | MY-07 | A strict server and a loose one | Same result, since the app sets strict mode for its own writes |
+
+### MariaDB
+
+MariaDB began as MySQL and has gone its own way since. The scenarios of MySQL run on it as well, and these are about what only it has. `tests/scenarios` has the steps.
+
+| ID | Scenario |
+| --- | --- |
+| MARIA-01 | Signs in every way MariaDB has, with and without encryption |
+| MARIA-02 | The list has everything a server holds, and what an ordinary user may see |
+| MARIA-03 | The details tell what is inside, with a script that makes it again |
+| MARIA-04 | Plans become steps with their rows and times, and the advice can be followed |
+| MARIA-05 | A change is planned where changes are allowed, and touches nothing |
+| MARIA-06 | A copy of another server says how it is doing |
+| MARIA-07 | A comparison knows sequences, packages, history and periods |
+| MARIA-08 | Types that only MariaDB has go everywhere and come back |
+| MARIA-09 | Backups keep sequences, packages and the rows of the past |
+| MARIA-10 | Values of every type are changed, added, found again and guarded |
+| MARIA-11 | MariaDB has its own name in links and in the file of connections |
+| MARIA-12 | Other apps say which connections are MariaDB |
+| MARIA-13 | Only functions the server has are offered, and the connection learns its name |
+| MARIA-14 | What only MariaDB can say gives no hidden value away |
+| MARIA-15 | No word that a server keeps for itself is written without quotes |
+| MARIA-16 | Every type and default that the form offers works |
 
 ### SQLite
 
@@ -763,7 +786,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 ## Not in 1.0
 
 - Windows, which Blood supports only as an experiment, and Intel Macs, which it does not support.
-- Other engines such as MariaDB, DuckDB and Redis. MariaDB is the closest, since it shares much with MySQL. The engine folders are designed so these can be added.
+- Other engines such as DuckDB and Redis. The engine folders are designed so these can be added.
 - Encrypted SQLite files, which need a different SQLite library.
 - A hosted service, accounts and live editing with others. Teams share queries, boards, themes and views through git.
 - A phone or browser version.
@@ -776,7 +799,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
 | Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
 | Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
-| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
+| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026, and MariaDB, decided 30 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |
 | Do schedules need a server from the start | Open. Suggested no, since the command line tool covers it |

@@ -733,6 +733,8 @@ DuckDB lets in one program that writes or many that read, changes little about a
 | DUCK-27 | The form tests a DuckDB file, and brings the engine |
 | DUCK-28 | What DuckDB refuses is said in words a person can use |
 | DUCK-29 | Triggers made in the form run on DuckDB |
+| DUCK-30 | BloodQL and another program share a file |
+| DUCK-31 | A long query stops when it is told to |
 
 ### ClickHouse
 

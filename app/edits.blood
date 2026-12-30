@@ -679,7 +679,7 @@ priv fn digits(text: str) -> bool {
 }
 
 /// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
-pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
+pub fn wrong(kind: bloodql.db.Kind, column: str, value: str, shorter: bool = false) -> Option<str> {
     let name = if kind == .MySql || kind == .SqlServer { plain_name(std.text.lower(column)) } else if kind == .ClickHouse { std.text.lower(bare(column)) } else { std.text.lower(column) }
     let text = std.text.trim(value)
     if kind == .SqlServer && text == "" {
@@ -696,7 +696,24 @@ pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
         if among(std.text.lower(text), ["t", "f", "true", "false", "yes", "no", "on", "off", "1", "0"]) { return .None }
         return .Some("This column takes true or false.")
     }
+    if (kind == .MySql || kind == .Postgres || kind == .SqlServer) && value != "" && among(plain_name(std.text.lower(column)), ["vector", "halfvec"]) {
+        let .Some(bytes) = vector_bytes(text) else { return .Some("This column takes a list of numbers, such as [0.1, 2, -3].") }
+        let count = (bytes.len() - 3) / 8
+        let wanted = room(column)
+        // MySQL keeps shorter lists too. Everybody else wants exactly so many.
+        if wanted != 0 && (count > wanted || count < wanted && !shorter) { return .Some("This column takes ${if shorter { "at most " } else { "" }}${wanted} numbers, and here ${if count == 1 { "is 1" } else { "are $count" }}.") }
+    }
     .None
+}
+
+/// The number in `vector(4)`, or 0 when it names none.
+priv fn room(column: str) -> u64 {
+    let n = 0u64
+    for i in 0..column.len() {
+        let c = column.byte(i)
+        if c >= '0' && c <= '9' && n < 1_000_000 { n = n * 10 + (c - '0').to_u64() } else if n > 0 { return n }
+    }
+    n
 }
 
 priv fn key(value: str) -> Vec<Part> { [Part { column: "id", old: .Some(value.clone()) }] }
@@ -756,4 +773,13 @@ test "EDIT-19 a row is called by its name where the key says nothing" {
     // The name is only for people. The row is still found by its key.
     e.act = .Remove
     assert e.statement(.Sqlite).values[0] == .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40")
+}
+
+test "EDIT-23 a vector of the wrong length is refused while typing" {
+    for (kind, column) in [(bloodql.db.Kind.MySql, "vector(4)"), (.Postgres, "vector(4)"), (.Postgres, "halfvec(4)"), (.SqlServer, "vector(4)")] {
+        assert wrong(kind, column, "[1, -0.5, 3e2, 4]") is .None && wrong(kind, column, "[1, 2, 3, 4, 5]") == .Some("This column takes 4 numbers, and here are 5.")
+        assert wrong(kind, column, "[1]") == .Some("This column takes 4 numbers, and here is 1.") && wrong(kind, column, "1, 2") == .Some("This column takes a list of numbers, such as [0.1, 2, -3].")
+    }
+    assert wrong(.MySql, "vector(4)", "[1, 2]", true) is .None && wrong(.MySql, "vector(4)", "[1, 2, 3, 4, 5]", true) == .Some("This column takes at most 4 numbers, and here are 5.")
+    assert wrong(.Postgres, "vector", "[1, 2]") is .None && wrong(.ClickHouse, "vector(4)", "x") is .None
 }

@@ -310,7 +310,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false, 
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), .Trino => trino_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else if kind == .Trino { trino_expected(mut w, p) } else { expected_findings(mut w, p) } }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => { mysql_findings(mut w, p); if bloodql.catalog.maria(server) { maria_findings(mut w, p, sql) } }, .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), .Trino => trino_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else if kind == .Trino { trino_expected(mut w, p) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
     if kind == .MySql && bloodql.catalog.maria(server) {
         for i in 0..w.out.len() {
@@ -319,7 +319,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false, 
             // Two of these around something mean that it is worked out, and MariaDB only has indexes over columns.
             if !std.text.contains(inside, "(") { continue }
             w.out[i].sql = ""
-            w.out[i].help = "MariaDB has no index over something that is worked out. A computed column with the same words can have one, and then the query asks for that column."
+            w.out[i].help = "MariaDB has no index over something that is worked out. A computed column with the same words can have one, and ${if bloodql.catalog.older(server, 10_110_800) { "then the statement has to ask for that column" } else { "the statement then uses it as it is" }}."
         }
     }
     // The most first, and what weighs the same stays in order.
@@ -539,6 +539,41 @@ priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
 
 pub fn time_text(ms: f64) -> str { bloodql.ms_text(ms) }
 
+/// Rows that are counted and thrown away to get to a later page.
+priv fn skipping(mut w: Work, p: Plan, i: u64, given: f64, skipped: f64) {
+    w.out.push(Finding { step: i, title: "Reads ${rows_text(skipped)} only to skip them", why: "An offset counts its way through everything before it, so later pages are slower.", help: "Ask for what comes after the last row you have, such as where id > 1000 order by id.", part: part_of(p, i) * skipped / std.f64.max(given, 1.0) })
+}
+
+/// How many rows a statement skips at its end, as in `limit 80000, 10` and `limit 10 offset 80000`.
+priv fn offset_of(sql: str) -> u64 {
+    let words = std.text.split(std.text.replace(std.text.replace(std.text.replace(std.text.lower(sql), "\n", " "), ";", " "), ",", " , "), " ")
+    let last: Vec<str> = []
+    for one in words { if one != "" { last.push(one.clone()) } }
+    let n = last.len()
+    if n < 4 || last[n - 4] != "limit" { return 0 }
+    let one = if last[n - 2] == "," { last[n - 3].clone() } else if last[n - 2] == "offset" { last[n - 1].clone() } else { "" }
+    std.num.parse_u64(one) catch { _ => 0 }
+}
+
+/// What only MariaDB does, whose plans say less about a limit and which joins without an index row by row.
+priv fn maria_findings(mut w: Work, p: Plan, sql: str) {
+    let skipped = offset_of(sql).to_f64()
+    if skipped >= 1000.0 && p.steps.len() > 0 { for i in 0..p.steps.len() { let given = p.steps[i].rows ?? 0.0; if given >= skipped { skipping(mut w, p, i, given, skipped); break } } }
+    for i in 0..p.steps.len() {
+        if p.steps[i].name != "Block nested loop join" || i + 1 >= p.steps.len() || i == 0 { continue }
+        let inner: view Step = p.steps[i + 1]
+        // The rows that were gathered stand right before it, at the same depth.
+        let k = i - 1
+        while k > 0 && p.steps[k].depth > p.steps[i].depth { k -= 1 }
+        let (outer, each) = (p.steps[k].rows ?? 0.0, (inner.rows ?? 0.0) / std.f64.max(inner.loops, 1.0))
+        let .Some(on) = named_as(w.tables, alias_of(inner)) else { continue }
+        if outer * each < 1_000_000.0 || part_of(p, i) < 0.05 { continue }
+        let columns = index_for(clauses(p.steps[i].about, on.alias, on.table))
+        for c in columns { if !is_plain(c) { columns = []; break } }
+        w.out.push(Finding { step: i, title: "Compares ${rows_text(outer)} with every row of ${on.table}", why: "No index leads from one side to the other, so each pair is looked at.", help: if columns.len() > 0 { "An index on ${listed(columns)} finds the partners of a row at once." } else { "Look whether the join condition is complete." }, sql: if columns.len() > 0 { make_index(.MySql, on.path, columns) } else { "" }, part: part_of(p, i) })
+    }
+}
+
 priv fn mysql_findings(mut w: Work, p: Plan) {
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
@@ -553,7 +588,7 @@ priv fn mysql_findings(mut w: Work, p: Plan) {
         }
         if std.text.starts_with(s.name, "Limit") {
             let given = below(p, i)
-            if std.text.contains(s.name, "Offset") && given - kept >= 1000.0 { w.out.push(Finding { step: i, title: "Reads ${rows_text(given - kept)} only to skip them", why: "An offset counts its way through everything before it, so later pages are slower.", help: "Ask for what comes after the last row you have, such as where id > 1000 order by id.", part: part_of(p, i) * (given - kept) / std.f64.max(given, 1.0) }) }
+            if std.text.contains(s.name, "Offset") && given - kept >= 1000.0 { skipping(mut w, p, i, given, given - kept) }
             // The sort knows how many are wanted, and gives no more than that.
             let k = i + 1
             if k < p.steps.len() && p.steps[k].name == "Sort" {
@@ -562,7 +597,7 @@ priv fn mysql_findings(mut w: Work, p: Plan) {
                 sorted_for_few(mut w, p, k, keys, below(p, k), kept)
             }
         }
-        if std.text.contains(s.name, "subquery") && std.text.contains(s.about, "dependent") { let runs = if i + 1 < p.steps.len() { p.steps[i + 1].loops } else { 1.0 }; if runs >= 100.0 { w.out.push(Finding { step: i, title: "Runs a query of its own ${many(runs)} times", why: "The inner select depends on the outer row, so it starts again for each of them.", help: "A join, or a grouped select that is joined, does it once.", part: part_of(p, i) }) } }
+        if (std.text.contains(s.name, "subquery") || s.name == "Subquery") && std.text.contains(s.about, "dependent") { let runs = if i + 1 < p.steps.len() { p.steps[i + 1].loops } else { 1.0 }; if runs >= 100.0 { w.out.push(Finding { step: i, title: "Runs a query of its own ${many(runs)} times", why: "The inner select depends on the outer row, so it starts again for each of them.", help: "A join, or a grouped select that is joined, does it once.", part: part_of(p, i) }) } }
         if std.text.contains(std.text.lower(s.name), "join") {
             let most = 0.0f64
             let k = i + 1

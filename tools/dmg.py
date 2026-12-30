@@ -66,9 +66,17 @@ def main():
                 if subprocess.run(["hdiutil", "detach", at], capture_output=True).returncode == 0:
                     break
                 subprocess.run(["sleep", "2"])
-        if os.path.exists(OUT):
-            os.remove(OUT)
-        run("hdiutil", "convert", rough, "-format", "ULMO", "-o", OUT)
+        # Right after the volume is gone the system can still hold on to the file for a moment.
+        for left in range(5, -1, -1):
+            if os.path.exists(OUT):
+                os.remove(OUT)
+            done = subprocess.run(["hdiutil", "convert", rough, "-format", "ULMO", "-o", OUT], capture_output=True, text=True)
+            if done.returncode == 0:
+                break
+            print("The disk image could not be packed.", done.stderr.strip())
+            if not left:
+                sys.exit(1)
+            subprocess.run(["sleep", "3"])
     print(f"Made build/release/{os.path.basename(OUT)}, {os.path.getsize(OUT) / 1e6:.1f} MB")
 
 

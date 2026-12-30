@@ -170,6 +170,7 @@ A locked window opens with the password of your account on this computer. Where 
 | D16 | Tables without a primary key can be edited when a row can still be identified. Otherwise the app says why not. | An edit can never match more than one row by accident. |
 | D17 | A connection can have rules that read columns, chosen by name or type, through any SQL, with named values of one's own. Secret values go to the keyring. Decrypting is one use. There are no rules until somebody writes one. | Works on every engine. A column that no rule can read shows as stored, with the reason. Agents get what is stored. |
 | D18 | Find a value in every table, or in the ones that were chosen. It reads one table after another, can be paused, and lists every hit with its table and column. | A hit opens the table at that row. Nothing is written, and it says beforehand how much it will read. |
+| D19 | Several tables stay open in tabs. A table opens in a new tab with `Ctrl` click, the mouse wheel, its menu or a key, and a plain click stays in the same tab. | Each tab keeps its filter, order, place and unsaved edits. Tabs can be moved, dragged out into a window, closed and brought back, and return after a restart. |
 
 ### What saving means on ClickHouse
 
@@ -437,6 +438,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | Next and previous page of rows | `Cmd ]` and `Cmd [` | `Ctrl ]` and `Ctrl [` |
 | Switch tab | `Cmd 1` to `Cmd 9` | `Alt 1` to `Alt 9` |
 | Close tab, reopen closed tab | `Cmd W`, `Cmd Shift T` | `Ctrl W`, `Ctrl Shift T` |
+| Open a table in a new tab | `Cmd T` | `Ctrl T` |
 | Fit the diagram | `F` | `F` |
 | Settings | `Cmd ,` | `Ctrl ,` |
 

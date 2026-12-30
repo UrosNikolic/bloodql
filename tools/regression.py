@@ -339,7 +339,7 @@ def files_with_tests():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26", "tr484")
+    lab = run("bin/lab", "up", "pg94", "pg95", "pg96", "pg10", "pg11", "pg12", "pg13", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26", "tr484")
     results = []
     files = files_with_tests()
 
@@ -356,9 +356,9 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "trust")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
-    # The first counts everything in a database where others make their own tables for a moment. The second drops and makes
-    # again what others look at. Both run by themselves, after the rest.
-    alone = ["app/catalog_tests.blood", "app/objects_tests.blood"]
+    # The first starts servers again with other certificates. The second counts everything in a database where others make
+    # their own tables for a moment. The third drops and makes again what others look at. They run by themselves, after the rest.
+    alone = ["app/trust_tests.blood", "app/catalog_tests.blood", "app/objects_tests.blood"]
     # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
     pairs = {}
     for path in files:

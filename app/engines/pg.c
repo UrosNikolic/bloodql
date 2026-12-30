@@ -45,7 +45,10 @@ static void notice(void *arg, const PGresult *res) {
     char *all = malloc(n);
     if (!all) abort();
     snprintf(all, n, "%s%s%s%s%s", text, more ? "\n" : "", more ? more : "", hint ? "\n" : "", hint ? hint : "");
-    session_note(arg, !level ? 'i' : !strcmp(level, "WARNING") ? 'w' : !strncmp(level, "DEBUG", 5) ? 'd' : 'i', all);
+    // Before 9.6 a server only sends the word in its own language. The code of a warning begins with 01 in every one.
+    const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE), *word = level ? level : PQresultErrorField(res, PG_DIAG_SEVERITY);
+    bool warning = level ? !strcmp(level, "WARNING") : code && !strncmp(code, "01", 2);
+    session_note(arg, warning ? 'w' : word && !strncmp(word, "DEBUG", 5) ? 'd' : 'i', all);
     free(all);
 }
 

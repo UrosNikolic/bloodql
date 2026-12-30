@@ -661,7 +661,7 @@ def talking(display, mouse, system, env):
     os.chmod(f"{home}/bin/secret-tool", 0o755)
     display.env.update(PATH=f"{home}/bin:{display.env['PATH']}", PGPASSWORD=lab.PASSWORD)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
 
     def settings(maker):
         with open(f"{home}/settings.toml", "w") as f:
@@ -2051,7 +2051,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "The buttons stay in their place while a test says how it went", nowhere.area(440, 620, 1000, 665) == still.area(440, 620, 1000, 665))
         click(873, 377)
         click(720, 459)
-        write("socks5://ana@127.0.0.1:56512")
+        write("socks5://ana@127.0.0.1:56542")
         closed = test("network-no-password")
         click(720, 532)
         write(proxies.PASSWORD)
@@ -2076,7 +2076,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "It opens through the proxy with what was typed", here >= 1, here)
         with open(file) as f:
             text = f.read()
-        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56512"' in text and 'server_name = "localhost"' in text, text)
+        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56542"' in text and 'server_name = "localhost"' in text, text)
         confirm("NET-08", "The app is still running", run.alive())
 
 
@@ -5749,7 +5749,7 @@ def backing(display, mouse, system, env):
             return str(e)
 
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
         f.write(f'[[connection]]\nid = "b"\nname = "shop file"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{shop}"\n')
         f.write(f'[[connection]]\nid = "c"\nname = "closed file"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{shop}"\n')
     display.env["PGPASSWORD"] = lab.PASSWORD

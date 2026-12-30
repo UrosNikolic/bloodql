@@ -133,8 +133,8 @@ OPEN = []
 def start():
     """One that takes anybody and one that wants a user, for each kind. A second try finds those of the first."""
     if not OPEN:
-        OPEN.extend([serve(56511, lambda s: socks(s, False)), serve(56512, lambda s: socks(s, True)),
-                     serve(56513, lambda s: http(s, False)), serve(56514, lambda s: http(s, True))])
+        OPEN.extend([serve(56541, lambda s: socks(s, False)), serve(56542, lambda s: socks(s, True)),
+                     serve(56543, lambda s: http(s, False)), serve(56544, lambda s: http(s, True))])
     return OPEN
 
 

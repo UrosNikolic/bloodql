@@ -9,6 +9,7 @@
 #include "papers.h"
 #include "reading.h"
 #include "since.h"
+#include "vector.h"
 
 #include <ctype.h>
 #include <openssl/evp.h>
@@ -38,6 +39,8 @@ typedef struct {
     char version[64];
     int number;
     bool maria, names_types, talked;
+    // Tables whose columns were looked up, and their vectors, each as `schema\ntable\n` and `schema\ntable\ncolumn` with a zero behind.
+    Buf tables, vectors;
     char *packet;
     size_t len, cap;
 } Conn;
@@ -405,6 +408,8 @@ done:
 static void hang_up(Conn *c) {
     if (!c) return;
     wire_close(&c->wire);
+    free(c->tables.data);
+    free(c->vectors.data);
     free(c->packet);
     free(c);
 }
@@ -731,7 +736,7 @@ static const char *type_name(uint8_t type, uint16_t flags, uint16_t charset, uin
 }
 
 static bool is_raw(const char *type) {
-    return strcmp(type, "blob") == 0 || strcmp(type, "binary") == 0 || strcmp(type, "varbinary") == 0 || strcmp(type, "geometry") == 0 || strcmp(type, "vector") == 0;
+    return strcmp(type, "blob") == 0 || strcmp(type, "binary") == 0 || strcmp(type, "varbinary") == 0 || strcmp(type, "geometry") == 0;
 }
 
 // Bytes that are not text are shown in hexadecimal, and bits as the ones and zeros they are.
@@ -749,6 +754,66 @@ static void raw_value(Result *r, const char *data, size_t n, bool bits, uint32_t
     }
     r->raw = !bits;
     result_value(r, space->data, space->len, false);
+}
+
+static bool among(const Buf *all, const char *one, size_t n) {
+    for (const char *p = all->data, *end = p + all->len; p && p < end; p += strlen(p) + 1) if (strlen(p) == n && !memcmp(p, one, n)) return true;
+    return false;
+}
+
+static void hex_literal(Buf *b, const char *p, size_t n) {
+    append(b, "_utf8mb4 x'", 11);
+    for (size_t i = 0; i < n; i++) { char two[3]; hex_of(two, p + i, 1); append(b, two, 2); }
+    append(b, "'", 1);
+}
+
+// MariaDB sends a vector as mere bytes and says nowhere that it is one. The rows are already on their way, so another connection
+// asks which columns of the table are vectors, once for every table with bytes that could be one.
+static void find_vectors(Session *s, Conn *c, Result *r) {
+    if (!c->maria || c->number < MARIA + 110700) return;
+    Conn *second = NULL;
+    bool tried = false;
+    for (uint32_t i = 0; i < r->columns; i++) {
+        const char *place = r->places[i];
+        if (!place || strcmp(r->types[i], "varbinary")) continue;
+        const char *cut = strchr(place, '\n'), *column = cut ? strchr(cut + 1, '\n') : NULL;
+        if (!column) continue;
+        column++;
+        if (!among(&c->tables, place, (size_t)(column - place))) {
+            if (!tried) {
+                Result none = { 0 };
+                second = join(s, c->wire.tunnel, true, &none);
+                free(none.error);
+                free(none.code);
+                tried = true;
+            }
+            if (!second) return;
+            Buf sql = { 0 };
+            static const char ask[] = "select column_name from information_schema.columns where data_type = 'vector' and table_schema = ";
+            append(&sql, ask, sizeof ask - 1);
+            hex_literal(&sql, place, (size_t)(cut - place));
+            append(&sql, " and table_name = ", 18);
+            hex_literal(&sql, cut + 1, (size_t)(column - cut - 2));
+            bool ok = command(second, sql.data, sql.len) && receive(second) && kind(second) != 0xff;
+            free(sql.data);
+            // The column, for some servers a packet that ends the columns, and then the names.
+            ok = ok && receive(second);
+            for (bool first = true; ok && (ok = receive(second)); first = false) {
+                if (kind(second) == 0xff) ok = false;
+                if (!ok || kind(second) == 0xfe) { if (first && second->len == 5) continue; break; }
+                Cursor p = packet(second);
+                char *name = string(&p);
+                append(&c->vectors, place, (size_t)(column - place));
+                append(&c->vectors, name, strlen(name) + 1);
+                free(name);
+            }
+            if (!ok) break;
+            append(&c->tables, place, (size_t)(column - place));
+            append(&c->tables, "", 1);
+        }
+        if (among(&c->vectors, place, strlen(place))) { free(r->types[i]); r->types[i] = copy_text("vector"); }
+    }
+    hang_up(second);
 }
 
 // Reads one set of rows, whose number of columns is in the packet at hand.
@@ -800,6 +865,7 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
             r->types[i] = copy_text(sized);
         }
     }
+    find_vectors(s, c, r);
     // Without the newer way of ending, a packet stands between the columns and the rows.
     bool old = false;
     for (bool first = true;; first = false) {
@@ -842,6 +908,7 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
             if (p.bad) goto gone;
             bool bits = r->type_ids[i] == 16;
             if (!null && (bits || is_raw(r->types[i]))) raw_value(r, data, n, bits, widths[i], &space);
+            else if (!null && !strcmp(r->types[i], "vector")) { vector_text(&space, data, n); result_value(r, space.data, space.len, false); }
             else result_value(r, data, n, null);
         }
     }

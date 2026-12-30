@@ -269,9 +269,46 @@ pub fn wants_type(kind: bloodql.db.Kind, column: str, server: u64) -> bool { kin
 /// A value turned into text by the server itself.
 priv fn as_text(kind: bloodql.db.Kind, mark: str, column: str) -> str { if kind == .Postgres && column != "" { "format('%s', $mark::$column)" } else { mark.clone() } }
 
+/// A vector of MySQL 9 or MariaDB, which both take as bytes and each has another function for its text.
+priv fn is_vector(kind: bloodql.db.Kind, column: str) -> bool { kind == .MySql && plain_name(std.text.lower(column)) == "vector" }
+
+/// The four bytes of a small number, the lowest one first.
+priv fn small_bytes(n: f64) -> [u8; 4] {
+    let left = n.to_f32().to_f64()
+    let bits = if left < 0.0 { 0x8000_0000u32 } else { 0u32 }
+    if left < 0.0 { left = 0.0 - left }
+    if left > 0.0 {
+        let power = 127u32
+        while left >= 2.0 { left = left / 2.0; power += 1 }
+        while left < 1.0 && power > 1 { left = left * 2.0; power -= 1 }
+        // The very smallest ones have no one in front.
+        if left < 1.0 { bits += (left * 8_388_608.0).to_u32() } else { bits += power * 8_388_608 + ((left - 1.0) * 8_388_608.0).to_u32() }
+    }
+    [(bits % 256).to_u8(), (bits / 256 % 256).to_u8(), (bits / 65_536 % 256).to_u8(), (bits / 16_777_216).to_u8()]
+}
+
+/// `[1, 0.5]` as bytes, or nothing when it is no list of numbers. Then the server says what is wrong with it.
+priv fn vector_bytes(text: str) -> Option<str> {
+    let whole = std.text.trim(text)
+    if whole.len() < 2 || whole.byte(0) != '[' || whole.byte(whole.len() - 1) != ']' { return .None }
+    let inner = std.text.trim(whole[1..whole.len() - 1])
+    let bytes: Vec<u8> = []
+    if inner != "" {
+        for one in std.text.split(inner, ",") {
+            let digits = std.text.trim(one)
+            for i in 0..digits.len() { let c = digits.byte(i); if !(c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None } }
+            let n = std.num.parse_f64(digits) catch { _ => return .None }
+            if n > 3.4e38 || n < -3.4e38 { return .None }
+            for b in small_bytes(n) { bytes.push(b) }
+        }
+    }
+    .Some("x'${std.enc.hex_str(bytes)}'")
+}
+
 /// Bytes as every database takes them in the text of a statement, or nothing when this is another kind of value.
 /// Only the digits 0 to f ever get into the statement, so nothing in a value can end it.
 pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> Option<str> {
+    if is_vector(kind, column) { return match value { .Some(text) => vector_bytes(text), .None => .Some("null") } }
     if !is_bytes(kind, column) { return .None }
     let .Some(text) = value else { return .Some("null") }
     let marked = std.text.starts_with(text, "0x") || std.text.starts_with(text, "\\x") || std.text.starts_with(text, "x'")
@@ -598,7 +635,7 @@ pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     if kind == .MySql {
         let base = plain_name(name)
         if std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary") { return .Some("Binary values cannot be edited yet.") }
-        if among(base, ["bit", "vector", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
+        if among(base, ["bit", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
     }
     if kind == .ClickHouse {
         for part in ["map(", "aggregatefunction(", "variant(", "dynamic", "nested(", "object("] { if std.text.contains(name, part) { return .Some("Values of this type cannot be edited yet.") } }

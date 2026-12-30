@@ -242,3 +242,37 @@ test "SERVER-07 a statement recorded with question marks gets a field for each v
     assert plan_steps(.Postgres, "select * from a where b = ?", "", 90_426).len() == 0 && plan_steps(.Postgres, "select * from a", "", 90_426) == ["explain (format json) select * from a"]
     assert std.text.contains(unplanned(.Postgres, "select * from a where b = $$1", 110_000), "PostgreSQL 12 and later can") && unplanned(.Postgres, "select * from a where b = $$1", 120_000) == ""
 }
+
+@tag("lab")
+test "MARIA-19 a user with few rights is told the one line that opens each page of the server" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Stdio = std.sys.SystemStdio } {
+        for port in ["56306", "56331", "56480", "56490"] {
+            let root = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(root)
+            // Counting is off on many servers of MariaDB, so that page comes last and is asked only where it is on.
+            for (page, sql, piece) in [
+                ("Users", bloodql.people.everybody(.MySql), "on mysql.*")
+                ("Running now", running(.MySql), "process on *.*")
+                ("Costliest statements", costliest(.MySql, "", 0, 0, 50), "on performance_schema.*")
+            ] {
+                for one in ["drop user if exists few_rights", "create user few_rights identified by 'lab-only'", "grant select on shop.orders to few_rights"] { assert tell_all(root, .Plain, one) == "" }
+                let own = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='few_rights' sslmode='require'", "lab-only", "", "", "")
+                assert bloodql.db.run(own, 3, .Read, 500, [bloodql.db.Statement.looks(sql)])
+                let no = bloodql.db.wait_for(own, 3, 30_000)
+                bloodql.db.Engines.free(no.handle)
+                bloodql.db.Engines.close(own)
+                let .Some(o) = refusal(.MySql, no.failure.message, "few_rights") else { assert "$port $page ${no.failure.message}" == "refused"; continue }
+                assert std.text.contains(o.sql, piece) || "$port $page ${o.sql} ${no.failure.message}" == ""
+                for one in std.text.split(o.sql, "; ") { assert tell_all(root, .Plain, std.text.replace(one, "'user'@'host'", "few_rights")) == "" }
+                // The line is enough, and no second refusal follows.
+                let again = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='few_rights' sslmode='require'", "lab-only", "", "", "")
+                assert bloodql.db.run(again, 3, .Read, 500, [bloodql.db.Statement.looks(sql)])
+                let r = bloodql.db.wait_for(again, 3, 30_000)
+                bloodql.db.Engines.free(r.handle)
+                bloodql.db.Engines.close(again)
+                assert "$port $page ${r.failure.message}" == "$port $page "
+            }
+            assert tell_all(root, .Plain, "drop user few_rights") == ""
+        }
+    }
+}

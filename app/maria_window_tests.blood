@@ -1,0 +1,68 @@
+/// MariaDB used the way the window uses it. `bin/lab up ma106 ma131` starts two of its servers.
+namespace bloodql
+
+/// Puts a value into a cell of the table that is open, by the name of its column.
+priv fn write_at(mut s: State, row: u64, name: str, value: Option<str>) needs { bloodql.db.Engines } {
+    s.selected = row
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { s.column = i } }
+    put(mut s, value)
+}
+
+@tag("lab")
+test "MARIA-10 values of every type are changed, added, found again and guarded" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        for (port, newest) in [("56331", true), ("56318", true), ("56306", false), ("56490", false)] {
+            let c = lab(port, .MySql, "shop", "root")
+            let table = "typed_${std.sys.Clock.wall().ns}"
+            // A name, its type, what is in it and what it becomes.
+            let all: Vec<(str, str, str, str)> = [
+                ("whole", "bigint unsigned", "18446744073709551615", "0"), ("exact", "decimal(30,10)", "-1.5000000000", "2.2500000000"), ("near", "double", "0.1", "1e100"), ("small", "float", "0.1", "2.5"), ("yes", "boolean", "1", "0")
+                ("word", "varchar(40)", "naïve 日", "o'k \\ \"x\""), ("fixed", "char(5)", "ab", "cd"), ("note", "text", "a\nb", ""), ("info", "json", "{\"a\": 1}", "[1, 2]"), ("mood", "enum('good','bad')", "good", "bad"), ("tags", "set('a','b')", "a,b", "")
+                ("day", "date", "2026-12-30", "0001-01-01"), ("hour", "time(6)", "-12:34:56.123456", "838:59:59.000000"), ("moment", "datetime(6)", "2026-12-30 12:13:14.123456", "9999-12-31 23:59:59.999999"), ("stamp", "timestamp(6) null", "2026-12-30 12:13:14.123456", "2001-02-03 04:05:06.000000"), ("born", "year", "1999", "2026")
+            ]
+            if port != "56490" { all.push(("six", "inet6", "2001:db8::ff00:42:8329", "::1")) }
+            if newest {
+                all.push(("uid", "uuid", "123e4567-e89b-12d3-a456-426614174000", "ffffffff-ffff-ffff-ffff-ffffffffffff"))
+                all.push(("four", "inet4", "192.0.2.33", "0.0.0.0"))
+            }
+            if newest || port == "56490" { all.push(("spot", "vector(3)", "[1,0.5,-2.25]", "[0.1,1e-10,-123456.79]")) }
+            if port == "56331" { all.push(("page", "xmltype", "<a>1</a>", "<b/>")) }
+            let columns = ""
+            let values = ""
+            for (name, type_, was, _) in all {
+                columns.push(", `$name` $type_")
+                values.push(", ${bloodql.edits.literal_for(.MySql, type_, .Some(was.clone()))}")
+            }
+            make(3, c.target(), ["create table `$table` (id int primary key$columns)", "insert into `$table` values (1$values)", "insert into `$table` (id) values (2)"])
+            let s = State { folder: "" }
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            open_named(mut s, table)
+            for (name, _, was, _) in all { assert "$port $name ${at(s, 0, name)}" == "$port $name $was" }
+            // Every value to another one, every empty cell to a value, and all of it is there afterwards.
+            for (name, _, was, next) in all { write_at(mut s, 0, name, .Some(next.clone())); write_at(mut s, 1, name, .Some(was.clone())) }
+            save(mut s)
+            for _i in 0..2000 { if s.wants_save == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+            assert "$port ${s.save_problem}" == "$port "
+            all_here(mut s)
+            open_named(mut s, table)
+            for (name, _, was, next) in all { assert "$port $name ${at(s, 0, name)} ${at(s, 1, name)}" == "$port $name $next $was" }
+            // Somebody else is faster, so nothing may be saved over it, whatever the type.
+            leave(mut s)
+            for (name, type_, was, next) in all {
+                let s = State { folder: "" }
+                enter(mut s, c, "lab-only")
+                all_here(mut s)
+                open_named(mut s, table)
+                write_at(mut s, 0, name, .Some(was.clone()))
+                make(3, c.target(), ["update `$table` set `$name` = null where id = 1"])
+                save(mut s)
+                for _i in 0..2000 { if s.wants_save == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+                assert "$port $name ${std.text.contains(s.save_problem, "Someone else changed")} ${s.save_problem}" == "$port $name true ${s.save_problem}"
+                leave(mut s)
+                make(3, c.target(), ["update `$table` set `$name` = ${bloodql.edits.literal_for(.MySql, type_, .Some(next.clone()))} where id = 1"])
+            }
+            make(3, c.target(), ["drop table `$table`"])
+        }
+    }
+}

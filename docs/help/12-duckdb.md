@@ -50,4 +50,5 @@ An agent reads the tables of the file and nothing else. It cannot open other fil
 
 - BloodQL uses DuckDB 2.0.1 and opens files from version 1.1 on
 - A file that DuckDB 2 has made may not open in version 1
+- A table that links to itself takes only the changes DuckDB can make on its own
 - Links that delete along do not exist in DuckDB, so a copy from another database leaves that part out and says so

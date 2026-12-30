@@ -10210,6 +10210,7 @@ def past_of_a_table(display, mouse, system, env):
     h.start("mariadb")
     try:
         h.sql(f"create table {h.at('prices')} (id int primary key, price int) with system versioning; insert into {h.at('prices')} values (1, 111); update {h.at('prices')} set price = 222; update {h.at('prices')} set price = 333")
+        h.sql(f"create table {h.at('named')} (id int primary key, price int, valid_from timestamp(6) generated always as row start invisible, valid_to timestamp(6) generated always as row end invisible, period for system_time (valid_from, valid_to)) with system versioning; insert into {h.at('named')} (id, price) values (1, 444); update {h.at('named')} set price = 555")
         with Run(display, "--empty") as run:
             h.sees("Hands", 10)
             h.press("Hands")
@@ -10223,6 +10224,12 @@ def past_of_a_table(display, mouse, system, env):
             h.press("Data")
             stays = h.until(lambda: any(n["name"].startswith("Filter") for n in h.tree()) and "Keys and rules" not in h.words(), 3)
             confirm("MARIA-17", "What was open before stays as it was", stays, h.words()[-600:])
+            spot = next(n["box"] for n in h.tree() if n["name"].startswith("named, "))
+            mouse.click(int(spot[0] + 60), int(spot[1] + spot[3] / 2), 0x111)
+            time.sleep(0.5)
+            h.press("See its history")
+            came = h.until(lambda: all(v in [n["name"] for n in h.tree()] for v in ("444", "555", "valid_from", "valid_to")), 4)
+            confirm("MARIA-17", "Columns with the times that have names of their own are found", came, h.words()[-600:])
     finally:
         h.end()
         h.close()

@@ -10230,6 +10230,68 @@ def lists_in_front(display, mouse, system, env):
         h.close()
 
 
+def growing(display, mouse, system, env):
+    """A double click on the empty part of the top bar expands the window, and another brings back the size it had."""
+    import floating
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "grow.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    desk = floating.Floating(display)
+
+    def twice(x, y):
+        left, top, _, _ = desk.size()[0]
+        for _ in range(2):
+            mouse.click(left + x, top + y)
+        time.sleep(0.9)
+
+    def size():
+        return desk.size()[0][2:]
+
+    try:
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client", "WAYLAND_DISPLAY": "wayland-floating"}) as run:
+            h.sees("Hands", 10)
+            desk.lift()
+            before = size()
+            left, top, _, _ = desk.size()[0]
+            mouse.click(left + 640, top + 18)
+            time.sleep(0.8)
+            confirm("WINDOW-13", "One click on the top bar leaves the window alone", size() == before and not desk.asked, (before, size(), desk.asked))
+            twice(640, 18)
+            h.look("window-expanded")
+            large = size()
+            confirm("WINDOW-13", "A double click expands the window", large == tuple(display.size) and desk.asked == ["expand"], (large, desk.asked))
+            twice(640, 18)
+            h.look("window-restored")
+            confirm("WINDOW-13", "Another brings back the size it had", size() == before and desk.asked == ["expand", "restore"], (before, size(), desk.asked))
+            twice(450, 300)
+            confirm("WINDOW-13", "Two clicks below the top bar do nothing to the window", size() == before and len(desk.asked) == 2 and run.alive(), (size(), desk.asked))
+        # X11 keeps the state on the window itself, where the desktop writes it down once it did what it was asked.
+        env = {k: v for k, v in display.env.items() if k != "WAYLAND_DISPLAY"}
+        env["DISPLAY"] = display.x_display()
+
+        def state():
+            tree = subprocess.run(["swaymsg", "-t", "get_tree", "-r"], env=display.env, capture_output=True, text=True).stdout
+            window = re.search(r'"window": (\d+)', tree)[1]
+            said = subprocess.run(["xprop", "-id", window, "_NET_WM_STATE"], env=env, capture_output=True, text=True, check=True).stdout
+            return "MAXIMIZED_HORZ" in said and "MAXIMIZED_VERT" in said
+
+        with Run(display, "--empty", env=env) as run:
+            time.sleep(2)
+            desk.lift()
+            went = [state()]
+            for _ in range(2):
+                twice(640, 18)
+                went.append(state())
+            confirm("WINDOW-13", "On X11 a double click expands the window, and another restores it", went == [False, True, False] and run.alive(), went)
+    finally:
+        desk.close()
+        h.close()
+
+
 def page_is_kept(display, mouse, system, env):
     """Somebody chooses a table and goes to Queries while the database still opens. The table was made anew since last time."""
     h = Hands(display, mouse, "window_page_test")
@@ -13424,7 +13486,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),

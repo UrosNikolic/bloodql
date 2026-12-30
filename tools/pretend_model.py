@@ -6,6 +6,7 @@ Run it by itself to try the window by hand: python3 tools/pretend_model.py 11999
 import http.server
 import json
 import re
+import ssl
 import sys
 import threading
 import time
@@ -70,6 +71,8 @@ def script(question, results):
 
 class Server(http.server.BaseHTTPRequestHandler):
     got = []
+    # Where each request went, what was said through the Responses API, and why something was refused.
+    paths, said, refused = [], [], []
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):
@@ -94,6 +97,7 @@ class Server(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Server.got.append((dict(self.headers), body))
+        Server.paths.append(self.path)
         if self.headers.get("Authorization") != "Bearer sk-pretend":
             out = json.dumps({"error": {"message": "Incorrect API key provided."}}).encode()
             self.send_response(401)
@@ -101,6 +105,10 @@ class Server(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(out)
             return
+        if self.path.endswith("/responses"):
+            return self.new_way(body)
+        if body["model"].startswith("gpt-6") and body.get("tools"):
+            return self.refuse(400, "Function tools are not supported with this model in /v1/chat/completions. Please use /v1/responses instead.")
         asked = [i for i, m in enumerate(body["messages"]) if m["role"] == "user"]
         question = body["messages"][asked[-1]]["content"].lower()
         results = [m["content"] for m in body["messages"][asked[-1]:] if m["role"] == "tool"]
@@ -130,10 +138,76 @@ class Server(http.server.BaseHTTPRequestHandler):
             pass
 
 
-def start(port=0):
+    def refuse(self, status, why, **more):
+        Server.refused.append(why)
+        out = json.dumps({"error": {"message": why, "type": "invalid_request_error", "param": None, "code": None, **more}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def new_way(self, body):
+        """The Responses API of OpenAI. It keeps nothing, so everything it said has to come back as it was, in the same order."""
+        if body["model"].startswith("old"):
+            return self.refuse(400, f"The model '{body['model']}' is not supported with the Responses API.", param="model")
+        items = body["input"]
+        ours = [i for i in items if i.get("type") or i.get("role") == "assistant"]
+        back = [i for i in ours if i.get("type") != "function_call_output"]
+        if back != Server.said[: len(back)] or len(back) != len(Server.said):
+            return self.refuse(400, "What came back is not what was said.")
+        calls = [i["call_id"] for i in items if i.get("type") == "function_call"]
+        if calls != [i["call_id"] for i in items if i.get("type") == "function_call_output"]:
+            return self.refuse(400, "No tool output found for a function call.")
+        if body.get("store") is not False or any("function" in t or not t.get("name") for t in body["tools"]):
+            return self.refuse(400, "Unknown parameter.")
+        last = max(i for i, m in enumerate(items) if m.get("role") == "user")
+        results = [i["output"] for i in items[last:] if i.get("type") == "function_call_output"]
+        text, tools, wait = script(items[last]["content"].lower(), results)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        n = len(Server.said)
+        output = [{"id": f"rs_{n}", "type": "reasoning", "summary": [], "encrypted_content": f"sealed-{n}"}]
+        if text:
+            output.append({"id": f"msg_{n}", "type": "message", "status": "completed", "role": "assistant", "phase": "commentary" if tools else "final_answer",
+                           "content": [{"type": "output_text", "text": text, "annotations": []}]})
+        for i, (name, args) in enumerate(tools or []):
+            output.append({"id": f"fc_{n}_{i}", "type": "function_call", "status": "completed", "call_id": f"call_{n}_{i}", "name": name, "arguments": json.dumps(args)})
+
+        def tell(kind, **more):
+            self.piece(json.dumps({"type": kind, **more}))
+
+        whole = {"id": f"resp_{n}", "object": "response", "model": body["model"] + "-2026-12-01"}
+        try:
+            tell("response.created", response={**whole, "status": "in_progress", "output": []})
+            for at, item in enumerate(output):
+                tell("response.output_item.added", output_index=at, item={k: v for k, v in item.items() if k not in ("content", "arguments")})
+                if item["type"] == "message":
+                    for part in re.findall(r"\s*\S+", text):
+                        tell("response.output_text.delta", output_index=at, content_index=0, delta=part)
+                        time.sleep(wait or 0.004)
+                    if tools is None:
+                        self.connection.close()
+                        return
+                if item["type"] == "function_call":
+                    tell("response.function_call_arguments.delta", output_index=at, delta=item["arguments"])
+                tell("response.output_item.done", output_index=at, item=item)
+            Server.said += output
+            tell("response.completed", response={**whole, "status": "completed", "output": output, "usage": {"input_tokens": 1234 + len(results), "output_tokens": 87}})
+            self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError, ValueError):
+            pass
+
+
+def start(port=0, certificate=None):
     """Starts it in the background and returns its address."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Server)
     server.daemon_threads = True
+    if certificate:
+        safe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        safe.load_cert_chain(*certificate)
+        server.socket = safe.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{server.server_address[1]}/v1"
 

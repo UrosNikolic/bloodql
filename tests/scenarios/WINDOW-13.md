@@ -4,4 +4,4 @@
 
 **Expected.** A single click leaves the window alone. The first double-click expands it without entering full screen. The second restores its size. The tab and button keep their usual actions. Other windows stay where they are.
 
-**Checked by.** `app/windows_tests.blood` checks which clicks ask for zoom. Check the size on each desktop.
+**Checked by.** `app/windows_tests.blood` checks which clicks ask for zoom. `tools/measure.py` clicks in a real window on Wayland and X11 and reads its size, with `tools/floating.py` as a desktop that can expand one. On a Mac by hand.

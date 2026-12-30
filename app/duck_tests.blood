@@ -1,52 +1,100 @@
 namespace bloodql
 
-// DuckDB files. These need libduckdb on the computer: `blood test app/duck_tests.blood --include-tags duckdb`.
+// DuckDB files, with the engine that `bin/lab` put into build/lab/duckdb. No server is needed.
 
-priv fn duck_say(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } { duck_ask(session, mode, bloodql.db.Statement.of(sql)) }
+priv fn duck_open(name: str) -> (str, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    bloodql.db.Engines.duck_home("build/lab/duckdb")
+    let path = "build/lab/duck-$name-${std.sys.Clock.wall().ns}.duckdb"
+    std.sys.Fs.write_atomic(path, "") catch { _ => () }
+    (path.clone(), duck_again(path))
+}
 
-priv fn duck_ask(session: u64, mode: bloodql.db.Mode, work: bloodql.db.Statement) -> str needs { bloodql.db.Engines, std.sys.Clock } {
-    assert bloodql.db.run(session, 1, mode, 10, [work.clone()])
-    let from = std.sys.Clock.wall().ns
-    loop {
-        if bloodql.db.take() is .Some(done) {
-            let out = if done.status != .Ok { "failed ${done.failure.message}" }
-                else if done.rows == 0 { "changed ${done.affected}" }
-                else {
-                    let text = ""
-                    for r in 0..done.rows { for c in 0..done.columns.len() { text = "$text${if c == 0 { if r == 0 { "" } else { "; " } } else { " " }}${bloodql.db.cell(done.handle, r, c) ?? "NULL"}" } }
-                    "$text"
-                }
-            bloodql.db.Engines.free(done.handle)
-            return out
+priv fn duck_again(path: str) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(15, path, "", "", "", "")
+}
+
+priv fn duck_say(session: u64, mode: bloodql.db.Mode, work: bloodql.db.Statement) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 1, mode, 100, [work.clone()])
+    let done = bloodql.db.wait_for(session, 1, 20000)
+    let out = if done.status != .Ok { "failed ${done.failure.message} @${done.failure.position}" }
+        else if done.columns.len() == 0 { "changed ${done.affected}" }
+        else {
+            let text = "${done.rows}"
+            for r in 0..done.rows { for c in 0..done.columns.len() { text = "$text${if c == 0 { "; " } else { " " }}${bloodql.db.cell(done.handle, r, c) ?? "NULL"}" } }
+            text
         }
-        assert std.sys.Clock.wall().ns - from < 20_000_000_000
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn duck_sql(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } { duck_say(session, mode, bloodql.db.Statement.of(sql)) }
+
+@tag("lab")
+test "DUCK-01 a DuckDB file is read, changed all or nothing, and mistakes say where they are" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("one")
+        let wrong = ""
+        for (mode, sql, says) in [
+            (bloodql.db.Mode.Plain, "create table orders (id integer primary key, note varchar, total decimal(10,2))", "changed 0"),
+            (.Whole, "insert into orders values (1, 'a note that is longer than twelve bytes', 9.50), (2, null, 3)", "changed 2"),
+            (.Read, "select id, note, total, id > 1, [1, 2] from orders order by id", "2; 1 a note that is longer than twelve bytes 9.50 false [1, 2]; 2 NULL 3.00 true [1, 2]"),
+            (.Read, "from orders select count(*)", "1; 2"),
+            (.Read, "-- nothing here", "changed 0"),
+            (.Read, "delete from orders", "only"),
+            (.Read, "commit; delete from orders", "failed Only one statement can run here. @0"),
+            (.Read, "copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "explain analyze copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "explain (analyze, format json) copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "export database 'build/lab/duck-out'", "only"),
+            (.Read, "attach 'build/lab/duck-out.duckdb' as other", "only"),
+            (.Read, "set threads = 1", "only"),
+            (.Read, "select * from enable_logging('QueryLog', storage := 'file')", "only"),
+            (.Read, "select * from \"force_checkpoint\"()", "only"),
+            (.Read, "pragma force_checkpoint", "only"),
+            (.Read, "select name from pragma_table_info('orders')", "3; id; note; total"),
+            (.Trial, "delete from orders", "changed 2"),
+            (.Hand, "delete from orders where id = 2", "changed 1"),
+            (.Hand, "select count(*) from orders", "1; 1"),
+            (.Hand, "rollback", "changed 0"),
+            (.Read, "select count(*) from orders", "1; 2"),
+            (.Plain, "insert into orders (id) values (7) returning id", "1; 7"),
+        ] {
+            let got = duck_sql(s, mode, sql)
+            let meant = if says == "only" { "failed Only reading is allowed here, and this can change something or reach files, programs or other servers. @0" } else { says }
+            if got != meant { wrong = "$wrong\n$sql\n   $got" }
+        }
+        // Where a mistake stands comes from the sign that DuckDB draws below the line.
+        let slip = duck_sql(s, .Read, "select id,\n  nme from orders")
+        if !std.text.starts_with(slip, "failed Referenced column \"nme\" not found") || !std.text.ends_with(slip, "@14") { wrong = "$wrong\n$slip" }
+        let ask = bloodql.db.Statement { sql: "select total from orders where id = ? and note is not distinct from ?", values: [.Some("2"), .None] }
+        if duck_say(s, .Read, ask) != "1; 3.00" { wrong = "$wrong\n${duck_say(s, .Read, ask)}" }
+        let one = bloodql.db.Statement { sql: "update orders set note = ? where id = ?", values: [.Some("x"), .Some("99")], expected: .Some(1) }
+        if !std.text.starts_with(duck_say(s, .Whole, one), "failed This would have changed 0 rows instead of 1") { wrong = "$wrong\nexpected" }
+        bloodql.db.Engines.close(s)
+        assert wrong == ""
     }
 }
 
-@tag("duckdb")
-test "DUCK-01 a DuckDB file is read, changed all or nothing, and listed" {
-    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
-        let file = bloodql.connection.from_file("/tmp/bloodql_duck_test.duckdb")
-        assert file.is_duck() && file.engine() == "DuckDB"
-        let session = file.open("")
-        assert duck_say(session, .Plain, "create or replace table orders (id integer primary key, note varchar, total decimal(10,2), made date default current_date)") == "changed 0"
-        assert duck_say(session, .Whole, "insert into orders (id, note, total) values (1, 'a note that is longer than twelve bytes', 9.50), (2, null, 3)") == "changed 2"
-        assert duck_say(session, .Read, "select id, note, total, id > 1, [1, 2] from orders order by id") == "1 a note that is longer than twelve bytes 9.50 false [1, 2]; 2 NULL 3.00 true [1, 2]"
-        assert duck_say(session, .Read, "delete from orders") == "failed Only reading is allowed here."
-        assert duck_say(session, .Read, "commit; delete from orders") == "failed Only one statement can run here."
-        assert duck_say(session, .Trial, "delete from orders") == "changed 2"
-        assert duck_say(session, .Read, "select count(*) from orders") == "2"
-        assert duck_say(session, .Hand, "delete from orders where id = 2") == "changed 1"
-        assert duck_say(session, .Hand, "rollback") == "changed 0"
-        assert duck_say(session, .Read, "select count(*) from orders -- still both;") == "2"
-        assert duck_say(session, .Read, bloodql.catalog.contents_sql(file.kind, file.side())) == " Tables t table orders  2 orders"
-        let orders = bloodql.catalog.Object { schema: "", section: "Tables", form: .Table, kind: "table", name: "orders", detail: "", rows: .None, id: "orders" }
-        assert std.text.starts_with(duck_ask(session, .Read, bloodql.catalog.fields_statement(file.kind, orders, false, file.side())), "id integer false true NULL")
-        assert std.text.starts_with(duck_ask(session, .Read, bloodql.catalog.every_field_statement(file.side())), "id integer false true")
-        assert std.text.contains(duck_ask(session, .Read, bloodql.catalog.inside_statement(file.kind, orders, file.side())), "Definition")
-        assert duck_ask(session, .Read, bloodql.db.Statement { sql: "select note from orders where id = @num1 and '@num1' <> ?2", values: [.Some("2"), .Some("x")] }) == "NULL"
-        assert duck_ask(session, .Whole, bloodql.db.Statement { sql: "update orders set note = ?1 where id = ?2 and cast(note as text) is ?3", values: [.Some("x"), .Some("2"), .None], expected: .Some(1) }) == "changed 1"
-        assert duck_say(session, .Plain, "insert into orders (id) values (7) returning id") == "7"
-        bloodql.db.Engines.close(session)
+@tag("lab")
+test "DUCK-02 a file is only held while somebody here works on it, and two tabs share it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (path, one) = duck_open("two")
+        let two = duck_again(path)
+        assert duck_sql(one, .Plain, "create table t as select 1 as a") == "changed 1"
+        // The second one reads what the first one wrote, and the other way round.
+        assert duck_sql(two, .Read, "select a from t") == "1; 1"
+        assert duck_sql(two, .Plain, "insert into t values (2)") == "changed 1"
+        assert duck_sql(one, .Read, "select sum(a) from t") == "1; 3"
+        // An open transaction keeps the file, and everybody here still reads what is really in it.
+        assert duck_sql(one, .Hand, "insert into t values (3)") == "changed 1"
+        assert duck_sql(two, .Read, "select sum(a) from t") == "1; 3"
+        assert duck_sql(one, .Hand, "commit") == "changed 0"
+        assert duck_sql(two, .Read, "select sum(a) from t") == "1; 6"
+        // A temporary table stays with its tab.
+        assert duck_sql(one, .Plain, "create temp table mine as select 5 as b") == "changed 1"
+        std.sys.Clock.sleep(std.time.millis(4000))
+        assert duck_sql(one, .Read, "select b from mine") == "1; 5"
+        bloodql.db.Engines.close(one)
+        bloodql.db.Engines.close(two)
     }
 }

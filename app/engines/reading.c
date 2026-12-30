@@ -23,6 +23,11 @@ static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote
     "iceberg*", "deltalake*", "hudi*", "paimon*", "catboostevaluate", NULL };
 // These hand SQL over to the database behind a catalog, where Trino no longer watches over it.
 static const char *const TRINO[] = { "query", "raw_query", "procedure", "execute", NULL };
+// These write a log or a file, change the engine for everybody, or run a text that nobody has looked at.
+static const char *const DUCKDB[] = { "enable_logging", "disable_logging", "truncate_duckdb_logs", "write_log", "checkpoint", "force_checkpoint", "enable_profiling",
+    "disable_profiling", "register_external_resource*", "create_external_resource", "destroy_external_resource", "deregister_external_resource",
+    "add_grammar_extension", "remove_grammar_extension", "query", "json_execute_serialized_sql", "nextval", "setval", "http_*", "postgres_*", "mysql_*", "sqlite_*",
+    "shell*", "cron*", NULL };
 static const char *const MYSQL[] = { "load_file", "sys_exec", "sys_eval", NULL };
 // A lock would stay in the session of an agent after its answer, and make others wait.
 static const char *const AGENTS[] = { "pg_advisory_*", "pg_try_advisory_*", "get_lock", NULL };
@@ -302,7 +307,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
 const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double, bool agent) {
     if (engine == 't') return tsql_refuses(sql, false, false);
     static const char *const no = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
-    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : CLICKHOUSE;
+    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : engine == 'd' ? DUCKDB : CLICKHOUSE;
     if (engine == 'm' && two_ways(sql)) return no;
     bool first = true;
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
@@ -335,10 +340,10 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
         } else if (letter(*p)) {
             while (inner(*p)) p++;
             n = (size_t)(p - from);
-            if (engine == 'p') {
+            if (engine == 'p' || engine == 'd') {
                 if (n == 1 && (*from == 'e' || *from == 'E') && *p == '\'') { p = over_quote(p, true); first = false; continue; }
                 if (n == 1 && (*from == 'u' || *from == 'U') && p[0] == '&' && p[1] == '"') return no;
-                if (first && ((n == 4 && (strncasecmp(from, "copy", 4) == 0 || strncasecmp(from, "call", 4) == 0 || strncasecmp(from, "load", 4) == 0)) || (n == 2 && strncasecmp(from, "do", 2) == 0))) return no;
+                if (engine == 'p' && first && ((n == 4 && (strncasecmp(from, "copy", 4) == 0 || strncasecmp(from, "call", 4) == 0 || strncasecmp(from, "load", 4) == 0)) || (n == 2 && strncasecmp(from, "do", 2) == 0))) return no;
             }
         } else {
             // A number such as 1e5 is no name.

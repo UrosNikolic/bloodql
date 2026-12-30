@@ -1,110 +1,19 @@
-// DuckDB files, through the library that the computer has. It is loaded when the first file is opened, so the app is
-// no larger and no slower to start for everybody else.
-#include "engine.h"
+// DuckDB files. See `duck_file.c` for who has a file open, and `duck_values.c` for how its values are read.
+#include "duck.h"
+#include "reading.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-
-// The part of DuckDB's C interface that is used here, written out so that building needs no header of theirs.
-typedef uint64_t idx_t;
-typedef struct { idx_t columns, rows, changed; void *data, *error, *internal; } DuckResult;
-typedef union { struct { uint32_t length; char inlined[12]; } small; struct { uint32_t length; char prefix[4]; char *at; } large; } DuckText;
-enum { DUCK_SELECT = 1, DUCK_EXPLAIN = 4, DUCK_TRANSACTION = 10, DUCK_PRAGMA = 17 };
-enum { DUCK_BOOLEAN = 1, DUCK_TINYINT, DUCK_SMALLINT, DUCK_INTEGER, DUCK_BIGINT, DUCK_UTINYINT, DUCK_USMALLINT, DUCK_UINTEGER,
-       DUCK_UBIGINT, DUCK_FLOAT, DUCK_DOUBLE, DUCK_TIMESTAMP, DUCK_DATE, DUCK_TIME, DUCK_INTERVAL, DUCK_HUGEINT, DUCK_VARCHAR,
-       DUCK_BLOB, DUCK_DECIMAL };
-
-#define DUCK(F) \
-    F(int, duckdb_create_config, (void **)) \
-    F(int, duckdb_set_config, (void *, const char *, const char *)) \
-    F(void, duckdb_destroy_config, (void **)) \
-    F(int, duckdb_open_ext, (const char *, void **, void *, char **)) \
-    F(void, duckdb_close, (void **)) \
-    F(int, duckdb_connect, (void *, void **)) \
-    F(void, duckdb_disconnect, (void **)) \
-    F(void, duckdb_interrupt, (void *)) \
-    F(void, duckdb_free, (void *)) \
-    F(int, duckdb_query, (void *, const char *, DuckResult *)) \
-    F(idx_t, duckdb_extract_statements, (void *, const char *, void **)) \
-    F(const char *, duckdb_extract_statements_error, (void *)) \
-    F(void, duckdb_destroy_extracted, (void **)) \
-    F(int, duckdb_prepare_extracted_statement, (void *, void *, idx_t, void **)) \
-    F(int, duckdb_prepare, (void *, const char *, void **)) \
-    F(const char *, duckdb_prepare_error, (void *)) \
-    F(void, duckdb_destroy_prepare, (void **)) \
-    F(int, duckdb_prepared_statement_type, (void *)) \
-    F(int, duckdb_bind_varchar_length, (void *, idx_t, const char *, idx_t)) \
-    F(int, duckdb_bind_null, (void *, idx_t)) \
-    F(int, duckdb_execute_prepared_streaming, (void *, DuckResult *)) \
-    F(const char *, duckdb_result_error, (DuckResult *)) \
-    F(void, duckdb_destroy_result, (DuckResult *)) \
-    F(idx_t, duckdb_column_count, (DuckResult *)) \
-    F(const char *, duckdb_column_name, (DuckResult *, idx_t)) \
-    F(int, duckdb_column_type, (DuckResult *, idx_t)) \
-    F(idx_t, duckdb_rows_changed, (DuckResult *)) \
-    F(int, duckdb_result_return_type, (DuckResult)) \
-    F(void *, duckdb_fetch_chunk, (DuckResult)) \
-    F(idx_t, duckdb_data_chunk_get_size, (void *)) \
-    F(void *, duckdb_data_chunk_get_vector, (void *, idx_t)) \
-    F(void *, duckdb_vector_get_data, (void *)) \
-    F(uint64_t *, duckdb_vector_get_validity, (void *)) \
-    F(void, duckdb_destroy_data_chunk, (void **))
-
-#define DECLARE(out, name, in) static out (*name) in;
-DUCK(DECLARE)
-
-static bool loaded;
-static pthread_mutex_t loading = PTHREAD_MUTEX_INITIALIZER;
-
-static bool load(void) {
-    pthread_mutex_lock(&loading);
-    if (!loaded) {
-        const char *const places[] = {
-#ifdef __APPLE__
-            "libduckdb.dylib", "/opt/homebrew/lib/libduckdb.dylib", "/usr/local/lib/libduckdb.dylib",
-#else
-            "libduckdb.so", "/usr/local/lib/libduckdb.so",
-#endif
-        };
-        void *library = NULL;
-        for (size_t i = 0; !library && i < sizeof places / sizeof *places; i++) library = dlopen(places[i], RTLD_NOW | RTLD_LOCAL);
-        bool all = library != NULL;
-#define FIND(out, name, in) if (all) all = (*(void **)&name = dlsym(library, #name)) != NULL;
-        DUCK(FIND)
-        loaded = all;
-    }
-    pthread_mutex_unlock(&loading);
-    return loaded;
-}
-
-typedef struct { void *db, *con; } Duck;
+#include <time.h>
 
 static bool duck_open(Session *s, Result *r) {
-    if (s->ssh && *s->ssh) { result_fail(r, BQL_ERROR, "DuckDB files can only be opened on this computer."); return false; }
-    if (!load()) { result_fail(r, BQL_ERROR, "DuckDB is not installed. Install libduckdb, which Homebrew calls duckdb, and try again."); return false; }
-    Duck *d = calloc(1, sizeof *d);
-    if (!d) abort();
-    void *config = NULL;
-    char *why = NULL;
-    duckdb_create_config(&config);
-    // What an agent reads stays inside the database, and it cannot turn that back on.
-    if (s->agent) {
-        duckdb_set_config(config, "enable_external_access", "false");
-        duckdb_set_config(config, "autoload_known_extensions", "false");
-        duckdb_set_config(config, "lock_configuration", "true");
-    }
-    bool ok = !duckdb_open_ext(s->target, &d->db, config, &why) && !duckdb_connect(d->db, &d->con);
-    duckdb_destroy_config(&config);
-    if (!ok) {
-        result_fail(r, BQL_ERROR, why ? why : "DuckDB could not open this file.");
-        duckdb_free(why);
-        if (d->db) duckdb_close(&d->db);
-        free(d);
-        return false;
-    }
+    if (s->ssh && *s->ssh) { result_fail(r, BQL_ERROR, "DuckDB opens files on this computer only. Copy the file here, or mount its folder."); return false; }
+    if (!duck_library(r)) return false;
+    Duck *d = duck_join(s);
+    if (!duck_begin(d, s->agent ? DUCK_GUARDED : DUCK_READS, r)) { duck_leave(d); return false; }
+    duck_done(d);
     pthread_mutex_lock(&s->lock);
     s->conn = d;
     pthread_mutex_unlock(&s->lock);
@@ -116,218 +25,364 @@ static void duck_close(Session *s) {
     Duck *d = s->conn;
     s->conn = NULL;
     pthread_mutex_unlock(&s->lock);
-    if (!d) return;
-    duckdb_disconnect(&d->con);
-    duckdb_close(&d->db);
-    free(d);
+    if (d) duck_leave(d);
 }
 
-static void duck_cancel(Session *s) { if (s->conn) duckdb_interrupt(((Duck *)s->conn)->con); }
+static void duck_cancel(Session *s) { if (s->conn) duck_stop(s->conn); }
 
-static bool quiet(Duck *d, const char *sql) {
-    DuckResult result;
-    bool ok = !duckdb_query(d->con, sql, &result);
-    duckdb_destroy_result(&result);
+// ---- mistakes
+
+// "Binder Error: words\n\nLINE 1: select nme from t\n               ^". The kind is its code, and the sign below says where it is.
+void duck_failure(Result *r, const char *why, const char *sql) {
+    if (!why || !*why) why = "DuckDB gave no reason.";
+    const char *line = strstr(why, "\n\nLINE "), *kind = strstr(why, " Error: "), *end = line ? line : why + strlen(why);
+    bool known = kind && kind < end && kind - why < 40;
+    const char *from = known ? kind + strlen(" Error: ") : why;
+    while (end > from && (end[-1] == '\n' || end[-1] == ' ')) end--;
+    char *said = copy_bytes((const uint8_t *)from, (size_t)(end - from));
+    result_fail(r, BQL_ERROR, said);
+    free(said);
+    if (known) { free(r->code); r->code = copy_bytes((const uint8_t *)why, (size_t)(kind - why)); }
+    if (!line || !sql) return;
+    // The number of the line, its text, and how far the sign stands from its start.
+    char *after = NULL;
+    long number = strtol(line + 7, &after, 10);
+    const char *text = after && *after == ':' ? after + 2 : NULL, *below = text ? strchr(text, '\n') : NULL;
+    if (!below) return;
+    size_t before = (size_t)(text - line - 2), sign = strspn(below + 1, " "), width = (size_t)(below - text);
+    if (below[1 + sign] != '^' || sign < before) return;
+    sign -= before;
+    const char *at = sql;
+    for (long i = 1; i < number && at; i++) { at = strchr(at, '\n'); if (at) at++; }
+    if (!at) return;
+    // A long line is cut on both sides, so what is left of it has to be found again.
+    if (width > 3 && !strncmp(text, "...", 3) && sign >= 3) {
+        size_t rest = width - 3;
+        if (rest > 3 && !strncmp(text + width - 3, "...", 3)) rest -= 3;
+        char *part = copy_bytes((const uint8_t *)text + 3, rest);
+        const char *found = strstr(at, part);
+        free(part);
+        if (!found) return;
+        at = found;
+        sign -= 3;
+    }
+    if (sign <= strlen(at)) r->position = (uint32_t)(at - sql + (long)sign) + 1;
+}
+
+static void refuse(Result *r, const char *why) {
+    result_fail(r, BQL_ERROR, why);
+    free(r->code);
+    r->code = copy_text("reading");
+}
+
+static bool quiet(Duck *d, const char *sql, Result *r) {
+    DuckResult said;
+    bool ok = !duckdb_query(d->con, sql, &said);
+    if (!ok && r) duck_failure(r, duckdb_result_error(&said), NULL);
+    duckdb_destroy_result(&said);
     return ok;
 }
 
-static const char *type_name(int type) {
-    static const char *const names[] = { "", "boolean", "tinyint", "smallint", "integer", "bigint", "utinyint", "usmallint", "uinteger",
-        "ubigint", "float", "double", "timestamp", "date", "time", "interval", "hugeint", "varchar", "blob", "decimal", "timestamp_s",
-        "timestamp_ms", "timestamp_ns", "enum", "list", "struct", "map", "uuid", "union", "bit", "time with time zone",
-        "timestamp with time zone", "uhugeint", "array" };
-    return type > 0 && type < (int)(sizeof names / sizeof *names) ? names[type] : "";
+// ---- what may run while only reading is allowed
+
+static const char ONLY[] = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
+
+static const char *word(const char **at, size_t *n) {
+    const char *from = over_space(*at, 'd'), *p = from;
+    while (inner(*p)) p++;
+    *n = (size_t)(p - from);
+    *at = p;
+    return from;
 }
 
-static bool is_number(int type) { return (type >= DUCK_TINYINT && type <= DUCK_DOUBLE) || type == DUCK_HUGEINT || type == DUCK_DECIMAL; }
+static bool is_word(const char *from, size_t n, const char *what) { return n == strlen(what) && !strncasecmp(from, what, n); }
 
-// Only texts, truths and whole numbers arrive here. Everything else was made a text by DuckDB itself.
-static void put(Result *r, int type, const void *data, idx_t row) {
-    char small[32];
-    int n = 0;
-    switch (type) {
-        case DUCK_VARCHAR: {
-            const DuckText *t = (const DuckText *)data + row;
-            uint32_t length = t->small.length;
-            result_value(r, length <= 12 ? t->small.inlined : t->large.at, length, false);
-            return;
+// A transaction that only reads still writes files, with COPY for one, and EXPLAIN ANALYZE runs what stands behind it. So only
+// statements that ask for rows get in, whatever they are wrapped in.
+static const char *refuses(Duck *d, const char *sql, int kind) {
+    static const char *const tells[] = { "table_info", "show_tables", "show_tables_expanded", "show_databases", "database_list", "database_size", "storage_info",
+        "collations", "functions", "version", "platform", "metadata_info", "show", "extension_versions", NULL };
+    static const char *const asks[] = { "pivot", "unpivot", "from", "with", "select", NULL };
+    const char *p = sql, *from;
+    size_t n;
+    switch (kind) {
+        case DUCK_SELECT: return NULL;
+        case DUCK_MULTI:
+            while (*(p = over_space(p, 'd')) == '(') p++;
+            from = word(&p, &n);
+            return named(from, n, asks) ? NULL : ONLY;
+        case DUCK_PRAGMA: case DUCK_CALL: {
+            from = word(&p, &n);
+            bool call = is_word(from, n, "call");
+            from = word(&p, &n);
+            if (call) return (n > 7 && !strncasecmp(from, "pragma_", 7) && named(from + 7, n - 7, tells)) || (n > 7 && !strncasecmp(from, "duckdb_", 7)) ? NULL : ONLY;
+            return *over_space(p, 'd') != '=' && named(from, n, tells) ? NULL : ONLY;
         }
-        case DUCK_BOOLEAN: n = snprintf(small, sizeof small, "%s", ((const uint8_t *)data)[row] ? "true" : "false"); break;
-        case DUCK_INTEGER: n = snprintf(small, sizeof small, "%d", ((const int32_t *)data)[row]); break;
-        case DUCK_BIGINT: n = snprintf(small, sizeof small, "%lld", (long long)((const int64_t *)data)[row]); break;
-        case DUCK_DOUBLE: n = snprintf(small, sizeof small, "%.17g", ((const double *)data)[row]); break;
-        default: break;
+        case DUCK_EXPLAIN: {
+            bool runs = false;
+            word(&p, &n);
+            const char *then = p;
+            from = word(&then, &n);
+            if (is_word(from, n, "analyze")) { runs = true; p = then; }
+            if (*over_space(p, 'd') == '(') {
+                // `(analyze, format json)`. With a query in brackets instead, this finds no option and asks about all of it.
+                const char *open = over_space(p, 'd') + 1, *name = open;
+                from = word(&name, &n);
+                if (is_word(from, n, "analyze") || is_word(from, n, "format")) {
+                    const char *close = strchr(open, ')');
+                    if (!close) return ONLY;
+                    for (const char *q = open; q < close; q++) if (!strncasecmp(q, "analyze", 7)) runs = true;
+                    p = close + 1;
+                }
+            }
+            if (!runs) return NULL;
+            void *inside = NULL;
+            const char *no = duckdb_prepare(d->con, p, &inside) ? ONLY : refuses(d, p, duckdb_prepared_statement_type(inside));
+            duckdb_destroy_prepare(&inside);
+            return no;
+        }
+        default: return ONLY;
     }
-    result_value(r, small, (size_t)n, n == 0);
 }
 
-// The same statement with every value made a text by DuckDB, or null when it cannot stand inside another one.
-static void *as_text(Duck *d, const char *sql) {
-    size_t n = strlen(sql);
-    while (n && strchr("; \t\r\n", sql[n - 1])) n--;
-    char *around = malloc(n + 64);
-    if (!around) abort();
-    sprintf(around, "SELECT COLUMNS(*)::VARCHAR FROM (%.*s\n)", (int)n, sql);
-    void *statement = NULL;
-    if (duckdb_prepare(d->con, around, &statement)) duckdb_destroy_prepare(&statement);
-    free(around);
+// Whether a statement leaves something in the connection that would go away with it.
+static bool leaves(const char *sql, int kind) {
+    static const char *const temporary[] = { "temp", "temporary", NULL };
+    if (kind == DUCK_SET || kind == DUCK_PREPARE || kind == DUCK_LOAD || kind == DUCK_ATTACH || kind == DUCK_PRAGMA) return true;
+    if (kind != DUCK_CREATE) return false;
+    size_t n;
+    const char *p = sql, *from = word(&p, &n);
+    from = word(&p, &n);
+    if (is_word(from, n, "or")) { word(&p, &n); from = word(&p, &n); }
+    return named(from, n, temporary);
+}
+
+// ---- one statement
+
+static bool bind(void *statement, const Statement *st, Result *r) {
+    for (uint32_t i = 0; i < st->params; i++) {
+        const char *v = st->values[i];
+        if (v ? duckdb_bind_varchar_length(statement, i + 1, v, st->sizes ? st->sizes[i] : strlen(v)) : duckdb_bind_null(statement, i + 1)) {
+            result_fail(r, BQL_ERROR, "The statement does not take as many values as it was given.");
+            return false;
+        }
+    }
+    return true;
+}
+
+static void in_quotes(Buf *out, const char *name) {
+    buf_say(out, "\"");
+    for (const char *p = name; *p; p++) { if (*p == '"') buf_say(out, "\""); buf_add(out, p, 1); }
+    buf_say(out, "\"");
+}
+
+// A few types only DuckDB can write as text. When an answer has one, the same query runs with those columns made a text.
+static void *with_texts(Duck *d, void *statement, const char *sql, Shape **types, uint64_t *count) {
+    if (!duckdb_prepared_statement_column_count || !duckdb_prepared_statement_column_logical_type || !duckdb_prepared_statement_column_name) return statement;
+    uint64_t n = duckdb_prepared_statement_column_count(statement);
+    Shape *all = calloc(n + 1, sizeof *all);
+    if (!all) abort();
+    bool any = false;
+    for (uint64_t i = 0; i < n; i++) { shape_of(&all[i], duckdb_prepared_statement_column_logical_type(statement, i)); any |= shape_foreign(&all[i]); }
+    void *other = NULL;
+    if (any) {
+        Buf out = { 0 };
+        char c[32];
+        size_t len = strlen(sql);
+        while (len && strchr("; \t\r\n", sql[len - 1])) len--;
+        buf_say(&out, "SELECT ");
+        for (uint64_t i = 0; i < n; i++) {
+            snprintf(c, sizeof c, "%sc%llu%s AS ", i ? ", " : "", (unsigned long long)i, shape_foreign(&all[i]) ? "::VARCHAR" : "");
+            buf_say(&out, c);
+            in_quotes(&out, duckdb_prepared_statement_column_name(statement, i));
+        }
+        buf_say(&out, " FROM (");
+        buf_add(&out, sql, len);
+        buf_say(&out, "\n) AS bloodql(");
+        for (uint64_t i = 0; i < n; i++) { snprintf(c, sizeof c, "%sc%llu", i ? ", " : "", (unsigned long long)i); buf_say(&out, c); }
+        buf_say(&out, ")");
+        buf_add(&out, "", 1);
+        if (duckdb_prepare(d->con, out.data, &other)) duckdb_destroy_prepare(&other);
+        free(out.data);
+    }
+    if (other) { duckdb_destroy_prepare(&statement); *types = all; *count = n; return other; }
+    for (uint64_t i = 0; i < n; i++) shape_free(&all[i]);
+    free(all);
     return statement;
 }
 
-static void bind(void *statement, const Statement *st) {
-    for (uint32_t i = 0; i < st->params; i++) {
-        if (st->values[i]) duckdb_bind_varchar_length(statement, i + 1, st->values[i], st->sizes ? st->sizes[i] : strlen(st->values[i]));
-        else duckdb_bind_null(statement, i + 1);
+// Whether times with a zone are shown in the zone of this computer. In any other one they are shown as UTC, which is right too.
+static bool zone_is_ours(Duck *d) {
+    DuckResult said;
+    bool same = false;
+    if (!duckdb_query(d->con, "SELECT current_setting('TimeZone')", &said)) {
+        void *chunk = duckdb_fetch_chunk(said);
+        if (chunk && duckdb_data_chunk_get_size(chunk)) {
+            const DuckText *t = duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, 0));
+            uint32_t n = t->small.length;
+            char zone[128], path[256] = "", *name;
+            snprintf(zone, sizeof zone, "%.*s", (int)(n < 100 ? n : 100), n <= 12 ? t->small.inlined : t->large.at);
+            const char *set = getenv("TZ");
+            if (set && *set) snprintf(path, sizeof path, "%s", set);
+            else if (realpath("/etc/localtime", path) == NULL) *path = 0;
+            name = strstr(path, "zoneinfo/");
+            same = !strcmp(name ? name + 9 : path, zone);
+        }
+        if (chunk) duckdb_destroy_data_chunk(&chunk);
     }
+    duckdb_destroy_result(&said);
+    return same;
 }
 
-// The app writes two things as SQLite takes them. A number is `@num1`, and to DuckDB `@` is another thing. A value
-// that may be null is compared with `is ?`, which DuckDB calls `is not distinct from`.
-static char *translated(const char *sql) {
-    char *out = malloc(strlen(sql) * 5 + 1), *to = out, quote = 0;
-    if (!out) abort();
-    for (const char *at = sql; *at;) {
-        if (quote) { if (*at == quote) quote = 0; }
-        else if (*at == '\'' || *at == '"') quote = *at;
-        else if (!strncasecmp(at, " is ?", 5)) { to = stpcpy(to, " is not distinct from ?"); at += 5; continue; }
-        else if (!strncmp(at, "@num", 4) && at[4] >= '1' && at[4] <= '9') { *to++ = '?'; at += 4; continue; }
-        *to++ = *at++;
+static bool zoned(const Shape *s) {
+    if (s->id == DUCK_TIMESTAMP_TZ || s->id == DUCK_TIMESTAMP_TZ_NS) return true;
+    uint32_t n = s->id == DUCK_LIST || s->id == DUCK_ARRAY ? 1 : s->id == DUCK_MAP ? 2 : s->id == DUCK_ENUM ? 0 : s->count;
+    for (uint32_t i = 0; i < n; i++) if (zoned(&s->parts[i])) return true;
+    return false;
+}
+
+// Reads the rows of an answer, as many as are wanted.
+static bool rows(Duck *d, Request *q, const char *sql, DuckResult *result, const Shape *meant, uint64_t known, Result *r) {
+    uint64_t columns = duckdb_column_count(result);
+    result_columns(r, (uint32_t)columns);
+    Shape *shapes = calloc(columns + 1, sizeof *shapes);
+    if (!shapes) abort();
+    Buf text = { 0 };
+    bool here = false, ok = true, any = false;
+    for (uint64_t i = 0; i < columns; i++) {
+        shape_of(&shapes[i], duckdb_column_logical_type(result, i));
+        text.len = 0;
+        shape_name(meant && i < known ? &meant[i] : &shapes[i], &text);
+        buf_add(&text, "", 1);
+        r->names[i] = copy_text(duckdb_column_name(result, i));
+        r->types[i] = copy_text(text.data);
+        any |= zoned(&shapes[i]);
     }
-    *to = 0;
-    return out;
+    if (any) here = zone_is_ours(d);
+    for (bool over = false; !over;) {
+        void *chunk = duckdb_fetch_chunk(*result);
+        if (!chunk) {
+            const char *why = duckdb_result_error(result);
+            if (why && *why) { duck_failure(r, why, sql); ok = false; }
+            break;
+        }
+        uint64_t size = duckdb_data_chunk_get_size(chunk);
+        for (uint64_t i = 0; size && i < columns; i++) shape_look(&shapes[i], duckdb_data_chunk_get_vector(chunk, i));
+        for (uint64_t y = 0; y < size; y++) {
+            if ((q->max_rows && r->rows >= q->max_rows) || r->truncated) { r->truncated = over = true; break; }
+            for (uint64_t i = 0; i < columns; i++) {
+                const Shape *one = &shapes[i];
+                if (shape_null(one, y)) { result_value(r, "", 0, true); continue; }
+                text.len = 0;
+                shape_text(one, y, here, &text);
+                r->raw = one->id == DUCK_BLOB || (r->flow && shape_number(one));
+                result_value(r, text.data ? text.data : "", text.len, false);
+            }
+        }
+        duckdb_destroy_data_chunk(&chunk);
+    }
+    for (uint64_t i = 0; i < columns; i++) shape_free(&shapes[i]);
+    free(shapes);
+    free(text.data);
+    return ok;
 }
 
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Duck *d = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
     void *extracted = NULL, *statement = NULL;
-    if (!strncasecmp(st->sql, "explain query plan", 18)) { result_fail(r, BQL_ERROR, "Plans of DuckDB are not read yet. Put explain before the statement and run it."); return false; }
-    char *sql = translated(st->sql);
-    idx_t many = duckdb_extract_statements(d->con, sql, &extracted);
+    uint64_t many = duckdb_extract_statements(d->con, st->sql, &extracted);
     if (many != 1) {
-        const char *why = many ? "Only one statement can run here." : duckdb_extract_statements_error(extracted);
+        const char *why = many ? NULL : duckdb_extract_statements_error(extracted);
         // Nothing but a comment is nothing to do.
         bool nothing = !many && (!why || !*why);
-        if (!nothing) result_fail(r, BQL_ERROR, why);
+        if (many) result_fail(r, BQL_ERROR, "Only one statement can run here.");
+        else if (!nothing) duck_failure(r, why, st->sql);
         duckdb_destroy_extracted(&extracted);
-        free(sql);
         return nothing;
     }
-    bool ok = !duckdb_prepare_extracted_statement(d->con, extracted, 0, &statement);
+    // What a text hides is looked for before DuckDB sees it, since it already reads files while it prepares a statement.
+    const char *no = read ? reaches_out(st->sql, 'd', false, false, s->agent) : NULL;
+    bool ok = !no;
+    if (no) refuse(r, no);
+    if (ok && duckdb_prepare_extracted_statement(d->con, extracted, 0, &statement)) { duck_failure(r, duckdb_prepare_error(statement), st->sql); ok = false; }
     duckdb_destroy_extracted(&extracted);
-    if (!ok) result_fail(r, BQL_ERROR, duckdb_prepare_error(statement));
     int kind = ok ? duckdb_prepared_statement_type(statement) : 0;
-    // A transaction that only reads could be ended by the statement itself, so only these get in.
-    if (ok && read && kind != DUCK_SELECT && kind != DUCK_EXPLAIN && kind != DUCK_PRAGMA) {
-        result_fail(r, BQL_ERROR, "Only reading is allowed here.");
-        ok = false;
-    }
-    // The columns keep the types that the statement itself has.
-    DuckResult typed = { 0 };
-    int *types = NULL;
-    if (ok && kind == DUCK_SELECT) {
-        void *around = as_text(d, sql);
-        if (around) {
-            bind(statement, st);
-            ok = !duckdb_execute_prepared_streaming(statement, &typed);
-            if (!ok) result_fail(r, BQL_ERROR, duckdb_result_error(&typed));
-            idx_t columns = ok ? duckdb_column_count(&typed) : 0;
-            types = calloc(columns + 1, sizeof *types);
-            if (!types) abort();
-            for (idx_t i = 0; i < columns; i++) types[i] = duckdb_column_type(&typed, i);
-            duckdb_destroy_result(&typed);
-            duckdb_destroy_prepare(&statement);
-            statement = around;
-        }
-    }
+    if (ok && read && (no = refuses(d, st->sql, kind))) { refuse(r, no); ok = false; }
+    Shape *types = NULL;
+    uint64_t count = 0;
+    if (ok && kind == DUCK_SELECT) statement = with_texts(d, statement, st->sql, &types, &count);
     DuckResult result = { 0 };
     bool ran = false;
+    ok = ok && bind(statement, st, r);
     if (ok) {
-        bind(statement, st);
+        // An answer can be larger than the memory, so it comes piece by piece where only so many rows are wanted.
+        bool flows = kind == DUCK_SELECT && duckdb_execute_prepared_streaming;
         ran = true;
-        ok = !duckdb_execute_prepared_streaming(statement, &result);
-        if (!ok) result_fail(r, BQL_ERROR, duckdb_result_error(&result));
+        ok = !(flows ? duckdb_execute_prepared_streaming : duckdb_execute_prepared)(statement, &result);
+        if (!ok) duck_failure(r, duckdb_result_error(&result), st->sql);
     }
-    // A change answers with one number, which is how many rows it changed. DuckDB says which of the two it is.
-    bool rows = ok && duckdb_result_return_type(result) == 3;
-    idx_t columns = rows ? duckdb_column_count(&result) : 0;
-    if (columns) {
-        result_columns(r, (uint32_t)columns);
-        for (idx_t i = 0; i < columns; i++) {
-            r->names[i] = copy_text(duckdb_column_name(&result, i));
-            r->types[i] = copy_text(type_name(types ? types[i] : duckdb_column_type(&result, i)));
-        }
-    }
-    while (ok && columns) {
-        void *chunk = duckdb_fetch_chunk(result);
-        if (!chunk) {
-            const char *why = duckdb_result_error(&result);
-            if (why && *why) { result_fail(r, BQL_ERROR, why); ok = false; }
-            break;
-        }
-        idx_t size = duckdb_data_chunk_get_size(chunk);
-        for (idx_t y = 0; y < size; y++) {
-            if (q->max_rows && r->rows >= q->max_rows) { r->truncated = true; break; }
-            for (idx_t i = 0; i < columns; i++) {
-                void *vector = duckdb_data_chunk_get_vector(chunk, i);
-                const uint64_t *valid = duckdb_vector_get_validity(vector);
-                r->raw = r->flow && is_number(types ? types[i] : duckdb_column_type(&result, i));
-                if (valid && !(valid[y / 64] >> (y % 64) & 1)) result_value(r, "", 0, true);
-                else put(r, duckdb_column_type(&result, i), duckdb_vector_get_data(vector), y);
-            }
-        }
-        duckdb_destroy_data_chunk(&chunk);
-        if (r->truncated) break;
-    }
-    if (ok) r->affected = columns ? r->rows : duckdb_rows_changed(&result);
-    // A change that was streamed is only counted once its answer is read.
-    if (ok && !columns) {
-        void *chunk = duckdb_fetch_chunk(result);
-        if (chunk) {
-            if (duckdb_data_chunk_get_size(chunk) && duckdb_column_type(&result, 0) == DUCK_BIGINT)
-                r->affected = (uint64_t)*(int64_t *)duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, 0));
-            duckdb_destroy_data_chunk(&chunk);
-        }
-        const char *why = duckdb_result_error(&result);
-        if (why && *why) { result_fail(r, BQL_ERROR, why); ok = false; }
-    }
-    if (ok && kind == DUCK_TRANSACTION) s->open = strncasecmp(st->sql + strspn(st->sql, " \t\r\n"), "begin", 5) == 0 || strncasecmp(st->sql + strspn(st->sql, " \t\r\n"), "start", 5) == 0;
+    // 3 says that it answers with rows, and 1 that it changed some.
+    int gives = ok ? duckdb_result_return_type(result) : 0;
+    if (gives == 3 && duckdb_column_count(&result)) { ok = rows(d, q, st->sql, &result, types, count, r); r->affected = r->rows; }
+    else if (gives == 1) r->affected = duckdb_rows_changed(&result);
     if (ran) duckdb_destroy_result(&result);
-    if (statement) duckdb_destroy_prepare(&statement);
+    duckdb_destroy_prepare(&statement);
+    for (uint64_t i = 0; i < count; i++) shape_free(&types[i]);
     free(types);
-    free(sql);
+    if (ok && kind == DUCK_TRANSACTION) {
+        const char *p = st->sql;
+        size_t n;
+        const char *from = word(&p, &n);
+        s->open = is_word(from, n, "begin") || is_word(from, n, "start");
+    }
+    if (ok && !read && leaves(st->sql, kind)) d->left = true;
     return ok;
 }
 
 static void duck_run(Session *s, Request *q, Result *r) {
     Duck *d = s->conn;
-    bool read = (q->flags & BQL_READ_ONLY) != 0, trial = (q->flags & BQL_TRIAL) != 0;
+    // It already ran, on this and on every other connection to the file.
+    if (s->starting) return;
+    bool read = (q->flags & BQL_READ_ONLY) != 0, trial = (q->flags & BQL_TRIAL) != 0, hand = (q->flags & BQL_HAND) != 0;
     bool whole = !read && (q->flags & (BQL_ALL_OR_NOTHING | BQL_TRIAL));
-    bool hand = (q->flags & BQL_HAND) != 0;
     if (!hand && !read && s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
+    if (!duck_begin(d, !read ? DUCK_WRITES : s->agent ? DUCK_GUARDED : DUCK_READS, r)) return;
     bool ours = (read && !s->open) || whole;
-    if (ours && !quiet(d, read ? "BEGIN TRANSACTION READ ONLY" : "BEGIN TRANSACTION")) { result_fail(r, BQL_ERROR, "DuckDB could not begin a transaction."); return; }
+    bool ok = !ours || quiet(d, read ? "BEGIN TRANSACTION READ ONLY" : "BEGIN TRANSACTION", r);
+    if (!ok) { duck_done(d); return; }
     if (!read) s->stage = 2;
-    bool ok = true;
     uint32_t i = 0;
     for (; i < q->statements && ok; i++) {
         const Statement *st = &q->list[i];
-        if (hand && !s->open && !controls(st->sql, 's') && quiet(d, "BEGIN TRANSACTION")) s->open = true;
-        ok = one(s, q, st, r);
+        // A statement that fails undoes itself here, when nothing came before it.
+        bool begun = hand && !s->open && !controls(st->sql, 'd') && quiet(d, "BEGIN TRANSACTION", NULL);
+        if (begun) s->open = true;
+        ok = !s->cancelled && one(s, q, st, r);
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
-            result_fail(r, BQL_ERROR, "Another number of rows would have changed, so nothing was changed. The row may have been changed or deleted by someone else.");
+            char text[200];
+            snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
+                     (unsigned long long)r->affected, r->affected == 1 ? "row" : "rows", (long long)st->expected);
+            result_fail(r, BQL_ERROR, text);
             free(r->code);
             r->code = copy_text("conflict");
             ok = false;
         }
-        if (!ok) break;
+        if (!ok) {
+            if (s->cancelled && r->status == BQL_OK) result_fail(r, BQL_CANCELLED, "Stopped.");
+            if (begun) { quiet(d, "ROLLBACK", NULL); s->open = false; }
+            break;
+        }
         result_step(s, q, r, i);
     }
     r->failed_at = ok ? 0 : i;
     if (ours) {
         bool keep = ok && !read && !trial;
-        if (!quiet(d, keep ? "COMMIT" : "ROLLBACK") && keep) result_fail(r, BQL_ERROR, "DuckDB could not keep these changes.");
+        if (keep) { if (!quiet(d, "COMMIT", r)) quiet(d, "ROLLBACK", NULL); }
+        else quiet(d, "ROLLBACK", NULL);
     }
+    d->holds = s->open || d->left;
+    duck_done(d);
 }
 
-const Engine duck_engine = { duck_open, duck_run, duck_close, duck_cancel, duck_cancel, .speaks = 's', .title = "DuckDB", .tries = true };
+const Engine duck_engine = { duck_open, duck_run, duck_close, duck_cancel, duck_cancel, .speaks = 'd', .title = "DuckDB", .tries = true };

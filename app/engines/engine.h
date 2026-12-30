@@ -122,7 +122,7 @@ typedef struct {
     bool finishes;
     // How rows of a file get in, or null.
     const struct Loader *loader;
-    // Which SQL it takes: 'p' for PostgreSQL, 's' for SQLite, 'm' for MySQL, 'c' for ClickHouse and 't' for SQL Server. What it is called.
+    // Which SQL it takes: 'p' for PostgreSQL, 's' for SQLite, 'm' for MySQL, 'c' for ClickHouse, 't' for SQL Server, 'r' for Trino and 'd' for DuckDB. What it is called.
     char speaks;
     const char *title;
     // What it was sent stays, because no transaction can be kept open for more than one journey.
@@ -201,7 +201,7 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, trino_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, trino_engine, duck_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);

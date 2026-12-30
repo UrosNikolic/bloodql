@@ -651,7 +651,7 @@ bool session_open(Session *s, Result *r) {
 
 // Blood's Kind.number also includes jobs that do not talk to databases.
 static char speaks(uint32_t kind) {
-    return kind == 12 ? 't' : kind == 14 ? 'r' : kind < 5 ? "pskmc"[kind] : 'p';
+    return kind == 12 ? 't' : kind == 14 ? 'r' : kind == 15 ? 'd' : kind < 5 ? "pskmc"[kind] : 'p';
 }
 
 // Seconds that go on while the computer sleeps.
@@ -734,7 +734,7 @@ static void *session_main(void *arg) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
-        bool rested = s->conn && !s->open && seconds_awake_or_not() - s->used >= 60 && (s->engine != &sqlite_engine || (s->ssh && *s->ssh));
+        bool rested = s->conn && !s->open && seconds_awake_or_not() - s->used >= 60 && s->engine != &duck_engine && (s->engine != &sqlite_engine || (s->ssh && *s->ssh));
         if ((!rested || still_there(s, r)) && (s->conn || session_open(s, r))) {
             // An empty request only connects, which is how a connection is tested.
             const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
@@ -847,11 +847,11 @@ int32_t bql_wake_fd(void) {
 }
 
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
-// 4 for ClickHouse. D1 uses 11, SQL Server uses 12, Convex uses 13 and Trino uses 14. Nothing is contacted until
+// 4 for ClickHouse. D1 uses 11, SQL Server uses 12, Convex uses 13, Trino uses 14 and DuckDB uses 15. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine, &trino_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine, &trino_engine, &duck_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -876,7 +876,8 @@ uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 512u << 10);
+    // DuckDB plans a query on the thread that asks, and takes more for a deep one than any server does. Only what is used counts.
+    pthread_attr_setstacksize(&attr, s->engine == &duck_engine ? 8u << 20 : 512u << 10);
     if (slot == MAX_SESSIONS || pthread_create(&thread, &attr, session_main, s) != 0) {
         pthread_mutex_lock(&all);
         if (slot < MAX_SESSIONS) sessions[slot] = NULL;

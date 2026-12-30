@@ -21,7 +21,7 @@ priv fn noun(kind: bloodql.db.Kind, what: str) -> str {
             other => other.clone()
         }
         .Sqlite => if what == "view" || what == "trigger" { what.clone() } else if what == "virtual table" { "table" } else { "" }
-        .MySql => if what == "view" || what == "trigger" || what == "function" || what == "procedure" || what == "event" { what.clone() } else { "" }
+        .MySql => if what == "view" || what == "trigger" || what == "function" || what == "procedure" || what == "event" || what == "sequence" || what == "package" { what.clone() } else { "" }
         .SqlServer => match what {
             "alias type" | "table type" | "assembly type" => "type"
             "database trigger" => "trigger"
@@ -66,7 +66,7 @@ pub fn sqlserver_module(o: bloodql.catalog.Object, script: str, alter: bool) -> 
 }
 
 /// The statement that deletes it, or nothing.
-pub fn dropped(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> str {
+pub fn dropped(kind: bloodql.db.Kind, o: bloodql.catalog.Object, server: u64 = 0) -> str {
     let what = noun(kind, o.kind)
     if what == "" { return "" }
     let full = path(kind, o.schema, o.name)
@@ -74,6 +74,8 @@ pub fn dropped(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> str {
     // An operator has a sign for a name, which takes no quotes.
     if o.kind == "operator" { full = "${bloodql.catalog.name_in(kind, o.schema)}.${o.name}" }
     if kind == .Postgres && std.text.starts_with(o.detail, "(") { full.push(o.detail) }
+    // Before 11.4 MariaDB only knows packages in the mode that reads what was written for Oracle.
+    if what == "package" && bloodql.catalog.older(server, 10_110_400) { return "set sql_mode = 'ORACLE';\n\ndrop package $full;\n\nset sql_mode = default" }
     "drop $what $full"
 }
 
@@ -98,10 +100,11 @@ pub fn placed(script: str, schema: str) -> str {
         if t.to == t.from { break }
         at = t.to
         let word = std.text.lower(script[t.from..t.to])
-        let names = if spots.len() == 0 { word == "procedure" || word == "function" || word == "event" || word == "view" || word == "trigger" } else { word == "on" }
+        let names = if spots.len() == 0 { word == "procedure" || word == "function" || word == "event" || word == "view" || word == "trigger" || word == "sequence" || word == "package" } else { word == "on" }
         if !names { continue }
         if word == "trigger" { trigger = true }
         let name = bloodql.ddl.token(script, t.to)
+        if word == "package" && std.text.lower(script[name.from..name.to]) == "body" { name = bloodql.ddl.token(script, name.to) }
         let next = bloodql.ddl.token(script, name.to)
         spots.push(if script[next.from..next.to] == "." { script.len() } else { name.from })
         at = name.to
@@ -130,7 +133,7 @@ priv fn query_at(script: str) -> Option<u64> {
 }
 
 /// A script to edit and run, which then takes the place of what is there. Nothing for what has none.
-pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> str {
+pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str, server: u64 = 0) -> str {
     if script == "" { return "" }
     let again = "${dropped(kind, o)};\n\n${if kind == .MySql { placed(script, o.schema) } else { script.clone() }}"
     match kind {
@@ -141,11 +144,11 @@ pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> 
             _ => ""
         }
         .Sqlite => if o.kind == "view" || o.kind == "trigger" { again } else { "" }
-        .MySql => match o.kind {
+        .MySql => if bloodql.catalog.maria(server) { maria_edited(o, script) } else { match o.kind {
             "view" => replacing(placed(script, o.schema))
             "function" | "procedure" | "trigger" | "event" => again
             _ => ""
-        }
+        } }
         .Trino => if o.kind == "view" || o.kind == "materialized view" { replacing(bloodql.catalog.trino_script(o, script)) } else { "" }
         .SqlServer => if sqlserver_text(o.kind) { sqlserver_module(o, script, true) } else if o.kind == "sequence" { sqlserver_sequence(o, script) } else if o.kind == "synonym" || noun(kind, o.kind) == "type" { again } else { "" }
         _ => match o.kind {
@@ -153,6 +156,29 @@ pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> 
             "materialized view" => match query_at(script) { .Some(at) => "alter table ${path(kind, o.schema, o.name)} modify query\n${script[at..script.len()]}", .None => "" }
             _ => ""
         }
+    }
+}
+
+/// MariaDB replaces everything in one go, so nobody finds it missing in between, and the rights to it stay.
+priv fn maria_edited(o: bloodql.catalog.Object, script: str) -> str {
+    match o.kind {
+        "view" | "function" | "procedure" | "trigger" | "event" => replacing(placed(script, o.schema))
+        // Where it starts is left out, as saying it would make it count from there again.
+        "sequence" => {
+            let at = std.text.find(script, " minvalue ") catch { _ => return "" }
+            let end = std.text.find(script, " ENGINE=") catch { _ => script.len() }
+            "alter sequence ${o.path(.MySql)}${script[at..end]};"
+        }
+        "package" => {
+            let out = ""
+            for p in bloodql.editor.statements(script, .MySql) {
+                let one = script[p.from..p.to].clone()
+                out.push("${if out == "" { "" } else { "\n\n" }}${if std.text.starts_with(std.text.lower(one), "create") { replacing(placed(one, o.schema)) } else { one.clone() }};")
+            }
+            if std.text.starts_with(out, "set sql_mode") { out.push("\n\nset sql_mode = default;") }
+            out
+        }
+        _ => ""
     }
 }
 

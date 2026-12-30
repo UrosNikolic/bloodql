@@ -303,7 +303,7 @@ static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char
     char *unlocked = NULL;
     ERR_clear_error();
     w->ctx = SSL_CTX_new(TLS_client_method());
-    if (!w->ctx) abort();
+    if (!w->ctx) { ok = tls_failed(w, "Could not start an encrypted connection.", host, r); goto done; }
     SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
     // TDS 7.x uses the TLS 1.2 handshake inside PRELOGIN packets.
     if (transport) {
@@ -348,6 +348,7 @@ static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char
         else if (pin && !pins_equal(w->ssl, pin)) ok = pin_failed(r, "SQL Server presented a different certificate than the one chosen for this connection.");
         else papers_keep(s, w->ssl);
     }
+done:
     BIO_free_all(transport);
     X509_free(pin);
     free(mode);

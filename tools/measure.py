@@ -10104,6 +10104,23 @@ def ends_of_a_field(display, mouse, system, env):
         h.close()
 
 
+def short_layout(display, mouse, system, env):
+    """Typing where the length of the keyboard layout leaves out the NUL that ends it."""
+    short = os.path.join(display.folder, "short_layout.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", short, os.path.join(ROOT, "tools", "short_layout.c"), "-ldl", "-lwayland-client"], check=True)
+    with Run(display, "--empty", env={**display.env, "LD_PRELOAD": short}) as run:
+        time.sleep(1.2)
+        mouse.click(180, 118)
+        time.sleep(0.4)
+        before = b"".join(display.picture().area(60, 100, 330, 135))
+        subprocess.run(["wtype", "-s", "150", "hello"], env=display.env, check=True)
+        time.sleep(0.5)
+        after = b"".join(display.picture().area(60, 100, 330, 135))
+        # The caret that comes and goes is far smaller than five letters.
+        changed = sum(before[i:i + 3] != after[i:i + 3] for i in range(0, len(before), 3))
+        confirm("KEYS-11", "Typing works when the layout comes without its ending", run.alive() and changed > 100, changed)
+
+
 def slow_disk(display, mouse, system, env):
     """A disk where every flush takes most of a second. The window goes on as if nothing was."""
     h = Hands(display, mouse, "window_disk_test")
@@ -13468,6 +13485,7 @@ def main():
         (None, file_cut),
         (None, file_huge),
         (None, long_script),
+        (None, short_layout),
         (None, slow_disk),
         (None, pressed_once),
         (None, page_is_kept),

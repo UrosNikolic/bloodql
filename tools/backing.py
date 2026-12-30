@@ -104,8 +104,8 @@ def settle(home, pg):
     env = arriving.settle(home)
     tools = f"{home}/mysql tools"
     os.mkdir(tools)
-    # Few computers have the MySQL client, so its program comes out of the lab's own server.
-    subprocess.run(["docker", "cp", "-q", f"{lab.ours('my9')}:/usr/bin/mysqldump", tools], check=True, capture_output=True)
+    # Few computers have the client of MySQL or MariaDB, so its program comes out of the lab's own server.
+    subprocess.run(["docker", "cp", "-q", f"{lab.ours(lab.MY)}:/usr/bin/{'mariadb-dump' if lab.MY_CLIENT == 'mariadb' else 'mysqldump'}", tools], check=True, capture_output=True)
     with open(f"{home}/config/connections.toml", "w") as f:
         for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]) if lab.PG == "pg19" else lab.PG_PORT, "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", lab.MY_PORT, "root", D), ("ch", "clickhouse", 56426, "default", D)):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
@@ -192,6 +192,41 @@ def mysql(ask, saved, check, home):
         sql(lab.MY, "delete from `Odd ``one`; delete from people limit 10", f"{D}_restored")
     again, _ = ask("restore_backup", "my", backup=path, into=f"{D}_restored")
     check("BACKUP-11", "MySQL there and back", good and same and again and sql(lab.MY, MY_SUM, f"{D}_restored") == want)
+    if lab.MY_CLIENT == "mariadb":
+        maria(ask, saved, check)
+
+
+# What only MariaDB has. Its packages need the words of Oracle before 11.4, and rows of the past come back from 10.11 on.
+MARIA = """
+create table prices (id int primary key, price decimal(10, 2), size inet6, place point not null, spatial index (place)) with system versioning;
+insert into prices values (1, 10, '::1', point(1, 2)), (2, 20, null, point(3, 4)), (3, 30, '::3', point(5, 6));
+update prices set price = 11 where id = 1; delete from prices where id = 2;
+create table stays (room int, since date, until date, period for stay (since, until), unique (room, stay without overlaps));
+insert into stays values (1, '2026-01-01', '2026-02-01'), (1, '2026-02-01', '2026-03-01');
+create sequence tickets start with 500 increment by 5 nocache;
+select nextval(tickets);
+set sql_mode = 'ORACLE';
+delimiter //
+create package tools as function twice(n int) return int; end//
+create package body tools as function twice(n int) return int as begin return n * 2; end; end//
+delimiter ;
+set sql_mode = default;
+"""
+MARIA_SUM = """select id, price, size, st_astext(place) from prices order by id; select count(*), min(room) from stays; select nextval(tickets); set sql_mode = 'ORACLE'; select tools.twice(21); set sql_mode = default; select table_name, table_type from information_schema.tables where table_schema = database() order by 1; select routine_name, routine_type from information_schema.routines where routine_schema = database() order by 1, 2;"""
+
+
+def maria(ask, saved, check):
+    sql(lab.MY, MARIA, D)
+    past = "select id, price, row_start, row_end from prices for system_time all order by row_start, id"
+    want, was = sql(lab.MY, MARIA_SUM, D), sql(lab.MY, past, D)
+    good, text = ask("back_up", "my")
+    fine, why = ask("restore_backup", "my", backup=saved(text), into=f"{D}_own") if good else (False, text)
+    got = sql(lab.MY, MARIA_SUM.replace("(tickets)", "(tickets) - 5"), f"{D}_own") if fine else why
+    now = sql(lab.MY, past, f"{D}_own") if fine else ""
+    keeps = lab.MY not in ("ma106",)
+    if not (good and fine and got == want and (now == was) == keeps):
+        print("MARIA-09", good, fine, "\nwant", want, "\ngot", got, "\nwas", was, "\nnow", now)
+    check("MARIA-09", "Sequences, packages, periods and the rows of the past come back", good and fine and got == want and (now == was) == keeps)
 
 
 def clickhouse(ask, saved, check):

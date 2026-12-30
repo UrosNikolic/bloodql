@@ -19,12 +19,12 @@ pub struct Plan {
     pub what: What = .All
     /// The folder of the programs, or empty to look where they usually are.
     pub tools: str = ""
-    /// The program that was found, whose version decides what it can be told.
-    pub version: str = ""
+    /// The program that was found. Its version decides what it can be told.
+    pub tool: Tool = Tool { fits: false }
 }
 
-/// The program that a server needs, and how both sides call themselves.
-pub struct Tool { pub path: str = "", pub version: str = "", pub server: str = "", pub fits: bool = false }
+/// The program that a server needs, and how both sides call themselves. `maria` is about the server.
+pub struct Tool { pub path: str = "", pub version: str = "", pub server: str = "", pub fits: bool = false, pub maria: bool = false }
 
 /// What is known about a file before it is brought back.
 pub struct Inside {
@@ -63,25 +63,32 @@ pub fn ending(kind: bloodql.db.Kind, plain: bool) -> str { match kind { .Postgre
 pub fn on_server(kind: bloodql.db.Kind) -> bool { kind == .ClickHouse || kind == .SqlServer }
 
 /// The program that makes backups of this server, and its name elsewhere.
-pub fn program(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "pg_dump", .MySql => "mysqldump", _ => "" } }
+pub fn program(kind: bloodql.db.Kind, maria: bool = false) -> str { match kind { .Postgres => "pg_dump", .MySql => if maria { "mariadb-dump" } else { "mysqldump" }, _ => "" } }
 
 /// Asks which program there is for this server. Only for those that need one.
 pub fn find(kind: bloodql.db.Kind, tools: str) -> bloodql.db.Statement { command("find", [tools.clone(), program(kind), if kind == .MySql { "mariadb-dump" } else { "" }]) }
 
 pub fn found(done: bloodql.db.Outcome) -> Tool needs { bloodql.db.Engines } {
-    Tool { path: bloodql.db.cell(done.handle, 0, 0) ?? "", version: bloodql.db.cell(done.handle, 0, 1) ?? "", server: bloodql.db.cell(done.handle, 0, 2) ?? "", fits: bloodql.db.cell(done.handle, 0, 3) == .Some("yes") }
+    Tool { path: bloodql.db.cell(done.handle, 0, 0) ?? "", version: bloodql.db.cell(done.handle, 0, 1) ?? "", server: bloodql.db.cell(done.handle, 0, 2) ?? "", fits: bloodql.db.cell(done.handle, 0, 3) == .Some("yes"), maria: bloodql.db.cell(done.handle, 0, 4) == .Some("yes") }
 }
 
 /// Why this program cannot back up that server, in words, or nothing.
 pub fn missing(kind: bloodql.db.Kind, t: Tool) -> str {
-    let name = program(kind)
+    let name = program(kind, t.maria)
     if t.fits { return "" }
     let whole = std.text.split(t.server, ".")[0].clone()
-    if t.path == "" { "There is no $name on this computer. Install ${if kind == .Postgres { "the PostgreSQL $whole client" } else { "the MySQL client" }}, or say where it is." } else { "$name ${t.version} is older than the server, which is ${t.server}. A backup needs $name ${if kind == .Postgres { whole } else { t.server }} or newer." }
+    if t.path == "" { "There is no $name on this computer. Install ${if kind == .Postgres { "the PostgreSQL $whole client" } else { "the ${if t.maria { "MariaDB" } else { "MySQL" }} client" }}, or say where it is." } else { "$name ${t.version} is older than the server, which is ${t.server}. A backup needs $name ${if kind == .Postgres { whole } else { t.server }} or newer." }
 }
 
 /// The first number of a version.
 fn major(version: str) -> u64 { std.num.parse_u64(std.text.split(version, ".")[0]) catch { _ => 0 } }
+
+/// Whether a MariaDB of this version can be given rows together with the time they were there.
+fn remembers(server: str) -> bool {
+    let parts = std.text.split(server, ".")
+    let first = major(server)
+    first > 10 || first == 10 && parts.len() > 1 && major(parts[1]) >= 11
+}
 
 fn ticks(name: str) -> str { "`${std.text.replace(std.text.replace(name, "\\", "\\\\"), "`", "\\`")}`" }
 
@@ -101,13 +108,15 @@ pub fn save(p: Plan) -> Vec<bloodql.db.Statement> {
             if p.what == .Structure { list.push("--schema-only") }
             if p.what == .Rows { list.push("--data-only") }
             // Six times faster than the usual way, and what it writes is as small.
-            if !p.plain && major(p.version) >= 16 { list.push("--compress=zstd:3") }
+            if !p.plain && major(p.tool.version) >= 16 { list.push("--compress=zstd:3") }
             list.push("--file=%")
             [command("save", list)]
         }
         .MySql => {
             let list: Vec<str> = [p.path.clone(), p.tools.clone(), "mysqldump", "mariadb-dump", "Sending SELECT query", "--single-transaction", "--quick", "--hex-blob", "--verbose", "--no-tablespaces", "--loose-set-gtid-purged=OFF", "--loose-column-statistics=0"]
             if p.what == .Structure { list.push("--no-data") }
+            // Without this the old rows of tables with history stay behind. Servers before 10.11 could not take them back.
+            if p.tool.maria && p.what != .Structure && remembers(p.tool.server) { list.push("--dump-history") }
             if p.what == .Rows { list.push("--no-create-info"); list.push("--skip-triggers") } else { list.push("--routines"); list.push("--events"); list.push("--triggers") }
             for one in ["--result-file=%", "--", p.database.clone()] { list.push(one.clone()) }
             [command("save", list)]
@@ -211,14 +220,18 @@ pub fn free_name(want: str, taken: [str]) -> str {
 }
 
 test "BACKUP-01 each database is backed up in its own way" {
-    let one = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.dump", version: "18.7" })
+    let one = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.dump", tool: Tool { version: "18.7" } })
     assert one.len() == 1 && one[0].sql == "save" && std.Vec.contains(one[0].values, .Some("--compress=zstd:3")) && std.Vec.contains(one[0].values, .Some("--format=custom"))
-    let old = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.sql", version: "15.2", plain: true, what: .Structure })
+    let old = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.sql", tool: Tool { version: "15.2" }, plain: true, what: .Structure })
     assert !std.Vec.contains(old[0].values, .Some("--compress=zstd:3")) && std.Vec.contains(old[0].values, .Some("--schema-only")) && std.Vec.contains(old[0].values, .Some("--format=plain"))
     let my = save(Plan { kind: .MySql, database: "-shop", path: "/x/shop.sql", what: .Rows })
     let last = my[0].values.len() - 1
     // A name that begins like an option stays a name.
     assert my[0].values[last] == .Some("-shop") && my[0].values[last - 1] == .Some("--") && std.Vec.contains(my[0].values, .Some("--no-create-info")) && !std.Vec.contains(my[0].values, .Some("--routines"))
+    for (server, keeps) in [("10.6.28", false), ("10.11.20", true), ("13.1.2", true)] {
+        let maria = save(Plan { kind: .MySql, database: "shop", path: "/x/shop.sql", tool: Tool { maria: true, server } })
+        assert std.Vec.contains(maria[0].values, .Some("--dump-history")) == keeps
+    }
     assert save(Plan { kind: .ClickHouse, database: "a`b", path: "o'k.zip" })[1].sql == "backup database `a\\`b` to File('o\\'k.zip') settings structure_only=false"
     assert place("S3('https://x/y', 'k', 's')") == "S3('https://x/y', 'k', 's')" && place("Disk notes.zip") == "File('Disk notes.zip')"
     assert save(Plan { kind: .Sqlite, database: "", path: "/x/a.db" })[0].values.len() == 1
@@ -228,6 +241,8 @@ test "BACKUP-02 a program that is too old or missing is said in words" {
     assert missing(.Postgres, Tool { path: "/usr/bin/pg_dump", version: "18.7", server: "18.2", fits: true }) == ""
     assert missing(.Postgres, Tool { path: "/usr/bin/pg_dump", version: "18.7", server: "19.0" }) == "pg_dump 18.7 is older than the server, which is 19.0. A backup needs pg_dump 19 or newer."
     assert missing(.Postgres, Tool { server: "17.2" }) == "There is no pg_dump on this computer. Install the PostgreSQL 17 client, or say where it is."
+    assert missing(.MySql, Tool { server: "11.8.10", maria: true }) == "There is no mariadb-dump on this computer. Install the MariaDB client, or say where it is."
+    assert missing(.MySql, Tool { path: "/usr/bin/mariadb-dump", version: "10.11", server: "11.8.10", maria: true }) == "mariadb-dump 10.11 is older than the server, which is 11.8.10. A backup needs mariadb-dump 11.8.10 or newer."
     assert missing(.MySql, Tool { server: "9.7.4" }) == "There is no mysqldump on this computer. Install the MySQL client, or say where it is."
 }
 

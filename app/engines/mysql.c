@@ -491,7 +491,9 @@ void mysql_reach(Session *s, Reach *to) {
     Conn *c = s->conn;
     const char *v = mysql_said(c->version);
     sscanf(v, "%d.%d", &to->major, &to->minor);
-    snprintf(to->named, sizeof to->named, "%s", v);
+    // Only the number, as `11.8.10-MariaDB-ubu2404` says more than anybody asked.
+    snprintf(to->named, sizeof to->named, "%.*s", (int)strspn(v, "0123456789."), v);
+    to->maria = c->maria;
     char *host = wire_setting(s->target, "host", "localhost"), *port = wire_setting(s->target, "port", "3306"), *user = wire_setting(s->target, "user", "");
     char *mode = wire_setting(s->target, "sslmode", "require"), *root = wire_setting(s->target, "sslrootcert", ""), *cert = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
     char local[8];

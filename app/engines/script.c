@@ -177,8 +177,9 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             word_over(c);
             if ((p == '-' && q == '-' && (c->engine != 'm' || i + 2 >= left || (unsigned char)from[i + 2] <= ' ')) || (p == '#' && (c->engine == 'm' || (c->engine == 'c' && (q == ' ' || q == '!'))))) { c->mode = M_LINE; i += p == '-'; continue; }
             if (p == '/' && q == '*') {
-                // What MySQL keeps in such a comment is run.
-                if (c->engine == 'm' && i + 2 < left && from[i + 2] == '!' && fresh) { c->solid = true; c->begin = i; c->first = c->line; }
+                // What MySQL and MariaDB keep in such a comment is run.
+                size_t sign = i + 2 < left && from[i + 2] == 'M' ? i + 3 : i + 2;
+                if (c->engine == 'm' && sign < left && from[sign] == '!' && fresh) { c->solid = true; c->begin = i; c->first = c->line; }
                 c->mode = M_BLOCK;
                 c->deep = 1;
                 i++;

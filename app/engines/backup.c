@@ -28,7 +28,7 @@ static void text(Result *r, const char *t) { result_value(r, t ? t : "", t ? str
 
 // ---- which program
 
-typedef struct { char *path; int major, minor; } Tool;
+typedef struct { char *path; int major, minor; bool maria; } Tool;
 
 // Where package managers and installers put them. An app that is started from the desktop has only a short PATH.
 static const char *const PLACES[] = {
@@ -60,10 +60,11 @@ static void consider(Tool **all, uint32_t *n, const char *folder, size_t len, co
     char *real = realpath(path, NULL);
     if (!real) return;
     for (uint32_t i = 0; i < *n; i++) if (!strcmp((*all)[i].path, real)) { free(real); return; }
-    Tool t = { real, 0, 0 };
+    Tool t = { .path = real };
     const char *ask[] = { real, "--version", NULL };
     char *said = NULL;
     if (run_program(ask, NULL, &said) == 0) version_of(&t, said);
+    t.maria = said && strstr(said, "MariaDB");
     free(said);
     if (!t.major) { free(real); return; }
     *all = realloc(*all, (*n + 1) * sizeof **all);
@@ -100,6 +101,21 @@ static bool pick(const Tool *all, uint32_t n, const Reach *to, Tool *best) {
         if (!best->path || (good && !fits) || (good == fits && (good ? v < had : v > had))) { *best = all[i]; fits = good; }
     }
     return fits;
+}
+
+// MySQL and MariaDB can each have a program called mysqldump. The one of MySQL leaves out what only MariaDB has, so
+// there it does not count. The one of MariaDB saves MySQL too, and is used when nothing else fits.
+static bool choose(Tool **all, uint32_t *n, const Reach *to, const char *folder, const char *name, const char *other, Tool *best) {
+    look_for(all, n, folder, name);
+    if (*other && (to->maria || !*n)) look_for(all, n, folder, other);
+    uint32_t own = 0;
+    for (uint32_t i = 0; i < *n; i++) if ((*all)[i].maria == to->maria) { Tool t = (*all)[i]; (*all)[i] = (*all)[own]; (*all)[own++] = t; }
+    if (pick(*all, own, to, best)) return true;
+    if (to->maria || own == *n) return false;
+    Tool had = *best;
+    if (pick(*all + own, *n - own, to, best)) return true;
+    if (had.path) *best = had;
+    return false;
 }
 
 // ---- running it
@@ -327,17 +343,16 @@ static const char *value(const Statement *st, uint32_t i) { return i < st->param
 static void find(Reach *to, const Statement *st, Result *r) {
     Tool *all = NULL, best;
     uint32_t n = 0;
-    look_for(&all, &n, value(st, 0), value(st, 1));
-    if (!n && *value(st, 2)) look_for(&all, &n, value(st, 0), value(st, 2));
-    bool fits = pick(all, n, to, &best);
-    result_columns(r, 4);
-    if (r->names) for (int i = 0; i < 4; i++) { free(r->names[i]); r->names[i] = copy_text((const char *[]){ "program", "version", "server", "fits" }[i]); }
+    bool fits = choose(&all, &n, to, value(st, 0), value(st, 1), value(st, 2), &best);
+    result_columns(r, 5);
+    if (r->names) for (int i = 0; i < 5; i++) { free(r->names[i]); r->names[i] = copy_text((const char *[]){ "program", "version", "server", "fits", "maria" }[i]); }
     char v[32];
     snprintf(v, sizeof v, "%d.%d", best.major, best.minor);
     text(r, best.path);
     text(r, best.path ? v : NULL);
     text(r, to->named);
     text(r, fits ? "yes" : "no");
+    text(r, to->maria ? "yes" : "no");
     drop_tools(all, n);
 }
 
@@ -357,16 +372,15 @@ static void save(Session *s, Reach *to, const Statement *st, Result *r) {
         int fd = open(part, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
         Tool *all = NULL, best;
         uint32_t n = 0;
-        look_for(&all, &n, value(st, 1), value(st, 2));
-        if (!n && *value(st, 3)) look_for(&all, &n, value(st, 1), value(st, 3));
+        bool fits = choose(&all, &n, to, value(st, 1), value(st, 2), value(st, 3), &best);
         if (fd < 0) {
             char why[1200];
             snprintf(why, sizeof why, "%s could not be written. %s.", path, strerror(errno));
             result_fail(r, BQL_ERROR, why);
-        } else if (!pick(all, n, to, &best)) {
+        } else if (!fits) {
             char why[1200];
             if (best.path) snprintf(why, sizeof why, "%s is version %d.%d, and the server is %s. A backup needs one that is as new as the server.", best.path, best.major, best.minor, to->named);
-            else snprintf(why, sizeof why, "There is no %s on this computer.", value(st, 2));
+            else snprintf(why, sizeof why, "There is no %s on this computer.", value(st, to->maria ? 3 : 2));
             result_fail(r, BQL_ERROR, why);
         } else {
             const char **args = calloc(st->params + 3u, sizeof *args);

@@ -15,7 +15,7 @@ import lab
 
 # Everything here ends in _test, so that other checks pass over it.
 BASE = {"": "linking_test", "_bare": "linking_bare_test"}
-SERVERS = {"postgres": (lab.PG, lab.PG_PORT, "postgres"), "mysql": ("my9", 56490, "root"), "clickhouse": ("ch26", 56426, "default")}
+SERVERS = {"postgres": (lab.PG, lab.PG_PORT, "postgres"), "mysql": (lab.MY, lab.MY_PORT, "root"), "clickhouse": ("ch26", 56426, "default")}
 # The way SQL says it, and what BloodQL calls it in DBML.
 RULES = ["cascade", "set null", "set default", "restrict", "no action"]
 

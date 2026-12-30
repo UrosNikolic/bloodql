@@ -79,7 +79,7 @@ def settle(home):
         f.write(f"#!/bin/sh\nprintf %s {lab.PASSWORD}\n")
     os.chmod(f"{home}/bin/secret-tool", 0o755)
     with open(f"{home}/config/connections.toml", "w") as f:
-        for kind, port, user in (("postgres", lab.PG_PORT, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
+        for kind, port, user in (("postgres", lab.PG_PORT, "postgres"), ("mysql", lab.MY_PORT, "root"), ("clickhouse", 56426, "default")):
             f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
         f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{home}/lab.db"\n')
         f.write(f'[[connection]]\nid = "sqlserver"\nname = "sqlserver"\nengine = "sqlserver"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\n{files.SQLSERVER}')

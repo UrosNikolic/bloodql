@@ -31,8 +31,9 @@ def sql(name, text, database=""):
     if name.startswith("pg"):
         ask = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database or "postgres"]
         text = lab.words(text, name)
-    elif name.startswith("my"):
-        ask = ["mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])]
+    elif name.startswith(("my", "ma")):
+        text = lab.my_words(text)
+        ask = [lab.MY_CLIENT, "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])]
     else:
         ask = ["clickhouse", "client", "--password", lab.PASSWORD, "--multiquery"]
     done = subprocess.run(["docker", "exec", "-i", lab.ours(name), *ask], input=text, capture_output=True, text=True)
@@ -93,8 +94,8 @@ def clean(pg):
         for one in left(server, "pg"):
             sql(server, f"drop database {one} with (force)")
         sql(server, f"drop role if exists {OWNER}")
-    for one in left("my9", "my"):
-        sql("my9", f"drop database {one}")
+    for one in left(lab.MY, "my"):
+        sql(lab.MY, f"drop database {one}")
     for one in left("ch26", "ch"):
         sql("ch26", f"drop database {one} sync")
 
@@ -106,7 +107,7 @@ def settle(home, pg):
     # Few computers have the MySQL client, so its program comes out of the lab's own server.
     subprocess.run(["docker", "cp", "-q", f"{lab.ours('my9')}:/usr/bin/mysqldump", tools], check=True, capture_output=True)
     with open(f"{home}/config/connections.toml", "w") as f:
-        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]) if lab.PG == "pg19" else lab.PG_PORT, "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", 56490, "root", D), ("ch", "clickhouse", 56426, "default", D)):
+        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]) if lab.PG == "pg19" else lab.PG_PORT, "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", lab.MY_PORT, "root", D), ("ch", "clickhouse", 56426, "default", D)):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
         for name, changes in (("lite", "ask"), ("shut", "never")):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nchanges = "{changes}"\nagents = "ask"\nfile = "{home}/lab.db"\n')
@@ -181,16 +182,16 @@ def postgres(pg, ask, saved, check, home):
 
 
 def mysql(ask, saved, check, home):
-    sql("my9", MY)
-    want = sql("my9", MY_SUM, D)
+    sql(lab.MY, MY)
+    want = sql(lab.MY, MY_SUM, D)
     good, text = ask("back_up", "my")
     path = saved(text) if good else ""
     fine, _ = ask("restore_backup", "my", backup=path)
-    same = fine and sql("my9", MY_SUM, f"{D}_restored") == want
+    same = fine and sql(lab.MY, MY_SUM, f"{D}_restored") == want
     if same:
-        sql("my9", "delete from `Odd ``one`; delete from people limit 10", f"{D}_restored")
+        sql(lab.MY, "delete from `Odd ``one`; delete from people limit 10", f"{D}_restored")
     again, _ = ask("restore_backup", "my", backup=path, into=f"{D}_restored")
-    check("BACKUP-11", "MySQL there and back", good and same and again and sql("my9", MY_SUM, f"{D}_restored") == want)
+    check("BACKUP-11", "MySQL there and back", good and same and again and sql(lab.MY, MY_SUM, f"{D}_restored") == want)
 
 
 def clickhouse(ask, saved, check):

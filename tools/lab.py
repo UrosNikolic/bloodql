@@ -408,6 +408,17 @@ PG = os.environ.get("BLOODQL_LAB_PG", "pg19")
 PG_PORT = (56500 if PG in ("pg94", "pg95", "pg96", "pg10", "pg11", "pg12", "pg13") else 56400) + int(PG[3:] if PG in ("pg94", "pg95", "pg96") else PG[2:])
 
 
+# The same for MySQL. BLOODQL_LAB_MY=ma131 puts MariaDB in its place, whose image from 11 on only has clients with names of its own.
+MY = os.environ.get("BLOODQL_LAB_MY", "my9")
+MY_PORT = SERVERS[MY][0]
+MY_CLIENT = "mariadb" if MY.startswith("ma") else "mysql"
+
+
+def my_words(sql):
+    """SQL written for MySQL, in the words MariaDB knows."""
+    return sql.replace("cte_max_recursion_depth", "max_recursive_iterations") if MY_CLIENT == "mariadb" else sql
+
+
 def words(sql, name=PG):
     """SQL written for a new PostgreSQL, in the words an older one knows."""
     version = 9 if name in ("pg94", "pg95", "pg96") else int(name[2:])

@@ -34,6 +34,11 @@ pub fn sense(kind: bloodql.db.Kind, c: Column) -> Sense {
     }
     if bloodql.edits.is_vector(kind, c.kind) { return .Sealed }
     if kind == .Trino && (std.text.starts_with(base, "interval") || among(base, ["hyperloglog", "p4hyperloglog", "setdigest", "qdigest", "tdigest", "geometry", "sphericalgeography", "kdbtree", "bingtile", "color"])) { return .Sealed }
+    if kind == .DuckDb {
+        if base == "variant" || base == "aggregate_state" { return .Sealed }
+        if bloodql.edits.duck_nested(k) { return .Other }
+        if among(base, ["hugeint", "uhugeint", "utinyint", "usmallint", "uinteger", "ubigint", "bignum"]) { return .Number }
+    }
     if std.text.ends_with(k, "[]") { return .Other }
     if base == "boolean" || base == "bool" { return .Truth }
     if base == "date" || base == "date32" { return .Day }
@@ -291,7 +296,7 @@ priv fn value_of(kind: bloodql.db.Kind, c: Column, t: str) -> str {
     }
     // A text is never compared with anything else there, so the value says what it is.
     if kind == .Trino && (which == .Day || which == .Moment) { return if which == .Day || t.len() == 10 { "date $value" } else { "timestamp ${std.text.replace(value, "T", " ")}" } }
-    if kind == .Trino && which == .Other { return bloodql.edits.literal_for(kind, c.kind, .Some(t.clone())) }
+    if (kind == .Trino || kind == .DuckDb && bloodql.edits.duck_nested(c.kind)) && which == .Other { return bloodql.edits.literal_for(kind, c.kind, .Some(t.clone())) }
     value
 }
 
@@ -306,7 +311,7 @@ priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
 priv fn like(kind: bloodql.db.Kind, before: str, t: str, after: str) -> str {
     let safe = std.text.replace(std.text.replace(std.text.replace(t, "\\", "\\\\"), "%", "\\%"), "_", "\\_")
     if kind == .SqlServer { safe = std.text.replace(safe, "[", "\\[") }
-    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer || kind == .Trino) && safe != t { " escape '\\'" } else { "" }}"
+    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer || kind == .Trino || kind == .DuckDb) && safe != t { " escape '\\'" } else { "" }}"
 }
 
 /// Two quotes stand for a value that is there and empty.
@@ -557,6 +562,7 @@ priv fn Reader.value(mut r: Reader, c: Column) -> Option<str> {
 
 priv fn Reader.raw(mut r: Reader, c: Column) -> Option<str> {
     if r.i >= r.toks.len() { return .None }
+    if r.kind == .DuckDb && bloodql.edits.duck_nested(c.kind) { return r.trino_value(c) }
     if r.kind == .Trino { let which = sense(r.kind, c); if which == .Day || which == .Moment || which == .Other { return r.trino_value(c) } }
     let date = r.kind == .SqlServer && r.run(["convert", "(", "date", ","])
     if r.i >= r.toks.len() { return .None }
@@ -650,7 +656,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
     if lowered != (small && r.kind == .Trino) || lowered && !r.run(["lower", "("]) { return .None }
     if small || r.word("ilike") {
         // Postgres and ClickHouse keep capitals apart here, which the choices do not.
-        if small && (r.kind == .Postgres || r.kind == .ClickHouse) { return .None }
+        if small && (r.kind == .Postgres || r.kind == .ClickHouse || r.kind == .DuckDb) { return .None }
         if r.i >= r.toks.len() { return .None }
         let .Text { s } = r.toks[r.i] else { return .None }
         let pattern = s.clone()
@@ -658,7 +664,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         if lowered && !r.sign(")") { return .None }
         let marked = false
         if r.word("escape") { if r.i >= r.toks.len() { return .None }; if r.toks[r.i] is .Text { s: mark } { if mark != "\\" { return .None } } else { return .None }; r.i += 1; marked = true }
-        if (r.kind == .Sqlite || r.kind == .SqlServer || r.kind == .Trino) && !marked && std.text.contains(pattern, "\\") { return .None }
+        if (r.kind == .Sqlite || r.kind == .SqlServer || r.kind == .Trino || r.kind == .DuckDb) && !marked && std.text.contains(pattern, "\\") { return .None }
         if r.kind == .SqlServer && !marked && std.text.contains(pattern, "[") { return .None }
         let (op, value) = unlike(pattern, r.kind)?
         if no && op != .Contains { return .None }

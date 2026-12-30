@@ -1,0 +1,188 @@
+/// Rows of a DuckDB file edited the way a person does it, through the window.
+namespace bloodql
+
+priv fn duck_file(name: str) -> bloodql.connection.Connection needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    bloodql.db.Engines.duck_home("build/lab/duckdb")
+    let file = "build/lab/duck-$name-${std.sys.Clock.wall().ns}.duckdb"
+    std.sys.Fs.write_atomic(file, "") catch { _ => () }
+    bloodql.connection.Connection { id: "duck-$name", name: "Roastery", kind: .DuckDb, file, access: .Ask }
+}
+
+priv fn duck_row(s: State, r: u64) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    for c in 0..s.grid.columns.len() { if c > 0 { out.push(" | ") }; out.push(bloodql.db.cell(s.grid.handle, r, c) ?? "NULL") }
+    out
+}
+
+@tag("lab")
+test "DUCK-07 rows of a DuckDB file are edited, added and deleted in the window, also without a key" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let c = duck_file("hand")
+        let wrong = ""
+        for sql in [
+            "create table keyed(id integer primary key, city varchar, total decimal(10,2))", "insert into keyed values (1, 'Oslo', 3.5), (2, null, 4)",
+            "create table loose(id integer, city varchar collate nocase, paid double, tags varchar[])",
+            "insert into loose values (1, 'ANA', 'nan', ['a', null]), (1, 'Ana', 'nan', ['a', null]), (2, null, null, null), (3, 'Porto', 5, []), (3, 'Porto', 5, []), (3, 'Porto', 5, [])",
+        ] { by_hand(c, sql) }
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_named(mut s, "keyed")
+        all_here(mut s)
+        if locked(s) is .Some(why) { wrong.push("keyed is locked, $why\n") }
+        for (row, column, to) in [(0u64, 1u64, "Bergen"), (1, 2, "4.25")] { s.selected = row; s.column = column; put(mut s, .Some(to.clone())) }
+        add_row(mut s, false)
+        s.column = 0
+        put(mut s, .Some("7"))
+        save_here(mut s)
+        wrong.push(s.save_problem)
+        let seen = ""
+        for r in 0..s.grid.rows { seen.push("${duck_row(s, r)}; ") }
+        if seen != "1 | Bergen | 3.50; 2 | NULL | 4.25; 7 | NULL | NULL; " { wrong.push("keyed has $seen\n") }
+
+        open_named(mut s, "loose")
+        all_here(mut s)
+        s.sorts = [("id", false)]
+        load_rows(mut s)
+        all_here(mut s)
+        if s.grid.rows != 6 || locked(s) is .Some(_) { wrong.push("loose has ${s.grid.rows} rows, ${locked(s) ?? ""}\n") }
+        // The same letters in another size are another row, though the column says they are equal.
+        let ana = 9u64
+        for r in 0..2 { if bloodql.db.cell(s.grid.handle, r, 1) == .Some("Ana") { ana = r } }
+        s.selected = ana
+        s.column = 1
+        put(mut s, .Some("Mia"))
+        // Of three rows that look the same, only one changes.
+        s.selected = 4
+        s.column = 1
+        put(mut s, .Some("Lisbon"))
+        s.selected = 2
+        s.column = 3
+        put(mut s, .Some("[\"new\", \"it's\"]"))
+        save_here(mut s)
+        if s.save_problem != "" { wrong.push("${s.save_problem}\n") }
+        let all: Vec<str> = []
+        for r in 0..s.grid.rows { all.push(duck_row(s, r)) }
+        std.Vec.sort(mut all)
+        let got = std.text.join(all, "\n")
+        if got != "1 | ANA | nan | [\"a\", null]\n1 | Mia | nan | [\"a\", null]\n2 | NULL | NULL | [\"new\", \"it's\"]\n3 | Lisbon | 5.0 | []\n3 | Porto | 5.0 | []\n3 | Porto | 5.0 | []" { wrong.push("loose has\n$got\n") }
+        leave(mut s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-08 every type of DuckDB is edited in the window and finds its row again without a key" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let c = duck_file("types")
+        let wrong = ""
+        by_hand(c, "create type mood as enum ('sad', 'it''s ok')")
+        // The type, a value of it, and what somebody types instead. The last one is what is there afterwards when that looks different.
+        let all = [
+            ("boolean", "true", "false", ""), ("tinyint", "-128", "127", ""), ("smallint", "1", "-32768", ""), ("integer", "1", "2147483647", ""), ("bigint", "1", "-9223372036854775808", ""),
+            ("hugeint", "1", "170141183460469231731687303715884105727", ""), ("utinyint", "1", "255", ""), ("usmallint", "1", "65535", ""), ("uinteger", "1", "4294967295", ""), ("ubigint", "1", "18446744073709551615", ""),
+            ("uhugeint", "1", "340282366920938463463374607431768211455", ""), ("bignum", "'99999999999999999999999999999999999999999999'", "12345678901234567890123456789012345678901234567890", ""), ("float", "0.1", "1.5", ""), ("double", "0.1", "1e300", "1e+300"), ("decimal(38,10)", "1.5", "-1234567890123456789012345678.0123456789", ""),
+            ("varchar", "'a'", "it's \\ \"b\" ", ""), ("varchar", "'a'", "", ""), ("date", "date '2024-02-29'", "0044-03-15", ""), ("time", "time '12:00:00.000001'", "23:59:59.5", ""), ("timetz", "timetz '12:00:00+02'", "01:02:03+05:30", ""),
+            ("timestamp", "timestamp '2024-01-01 12:00:00.123456'", "2025-06-01 00:00:00.5", ""), ("timestamp_s", "timestamp_s '2024-01-01 12:00:00'", "2025-06-01 01:02:03", ""), ("timestamp_ms", "timestamp_ms '2024-01-01 12:00:00.123'", "2025-06-01 01:02:03.4", ""), ("timestamp_ns", "timestamp_ns '2024-01-01 12:00:00.123456789'", "2025-06-01 01:02:03.000000001", ""), ("timestamptz", "timestamptz '2024-01-01 12:00:00+00'", "2025-06-01 01:02:03+00", ""),
+            ("interval", "interval '1 month 2 days'", "3 days 04:05:06", ""), ("uuid", "'00000000-0000-0000-0000-000000000001'::uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", ""), ("bit", "'0101'::bit", "111000", ""), ("json", "'{\"a\": 1}'", "{\"b\":  [1, null]}", ""), ("mood", "'sad'", "it's ok", ""),
+            ("integer[]", "[1, null]", "[3, 4]", ""), ("varchar[]", "['a']", "[\"it's\", null, \"\"]", ""), ("integer[2][]", "[[1, 2]]", "[[3, 4], null]", ""), ("struct(a integer, \"B c\" varchar)", "{'a': 1, 'B c': 'x'}", "{\"a\": 2, \"B c\": \"it's\"}", ""), ("map(varchar, integer)", "map {'k': 1}", "{\"k'\": 2, \"z\": null}", ""),
+            ("union(num integer, str varchar)", "union_value(num := 1)", "{\"str\": \"x\"}", ""), ("timestamp[]", "[timestamp '2024-01-01 12:00:00']", "[\"2025-01-01 00:00:00.5\"]", ""), ("blob[]", "['\\xAA'::blob]", "[\"\\\\x00\\\\xff\"]", ""), ("struct(d decimal(20,3), m map(integer, uuid[]))", "{'d': 1.5, 'm': map {1: ['00000000-0000-0000-0000-000000000001'::uuid]}}", "{\"d\": 7.125, \"m\": {\"5\": []}}", ""),
+        ]
+        let n = 0u64
+        for (kind, value, _, _) in all { n += 1; for how in ["id integer primary key", "id integer"] { by_hand(c, "create table \"${if how == "id integer" { "free" } else { "own" }} $n\" ($how, v $kind)"); by_hand(c, "insert into \"${if how == "id integer" { "free" } else { "own" }} $n\" values (1, $value), (2, null), (3, $value)") } }
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        n = 0
+        for (kind, value, to, says) in all {
+            n += 1
+            let kept = ""
+            for how in ["own", "free"] {
+                open_named(mut s, "$how $n")
+                all_here(mut s)
+                // A row moves to the end when a list in it changes.
+                s.sorts = [("id", false)]
+                load_rows(mut s)
+                all_here(mut s)
+                if locked(s) is .Some(why) { wrong.push("$how $kind is locked, $why\n"); continue }
+                s.selected = 0
+                s.column = 1
+                if may_type(mut s) is .None { wrong.push("$how $kind may not be typed, ${s.note}\n"); continue }
+                put(mut s, .Some(to.clone()))
+                s.selected = 1
+                put(mut s, .Some(to.clone()))
+                save_here(mut s)
+                if s.save_problem != "" { wrong.push("$how $kind to $to, ${s.save_problem}\n"); undo(mut s, 0, .None); undo(mut s, 0, .None); s.save_problem = ""; continue }
+                let (a, b) = (bloodql.db.cell(s.grid.handle, 0, 1) ?? "NULL", bloodql.db.cell(s.grid.handle, 1, 1) ?? "NULL")
+                if a != (if says == "" { to } else { says }) || a != b { wrong.push("$how $kind gives $a and $b instead of $to\n") }
+                // Taking the value away again finds the row by the new value.
+                s.selected = 0
+                put(mut s, .None)
+                s.selected = 2
+                remove_row(mut s)
+                save_here(mut s)
+                if s.save_problem != "" { wrong.push("$how $kind back, ${s.save_problem}\n"); while mine(s).len() > 0 { undo(mut s, 0, .None) }; s.save_problem = ""; continue }
+                if bloodql.db.cell(s.grid.handle, 0, 1) is .Some(left) { wrong.push("$how $kind keeps $left\n") }
+                if s.grid.rows != 2 { wrong.push("$how $kind has ${s.grid.rows} rows\n") }
+            }
+        }
+        leave(mut s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-09 a DuckDB table without a key is paged through, and its rows are found by all they hold" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let c = duck_file("paging")
+        let wrong = ""
+        for sql in [
+            "create table sold (id bigint primary key, shop int not null, day date not null, note text)",
+            "insert into sold select n, n % 7, date '2026-01-01' + (n % 40)::int, case when n % 3 > 0 then 'n' || n % 50 end from range(1, 1051) r(n)",
+            "create table loose as from sold", "delete from loose where id = 4", "insert into loose from sold where id = 4",
+            "create table big as select (i % 3)::integer as same, ('\\x' || right('0' || to_hex(i % 200), 2))::blob as raw, interval (i) minute as span, 'w' || (i // 2) as word, i as n from range(0, 25000) r(i)",
+            "create table sealed as select 1 as id, 5::variant as v, [9::bignum, null] as b, {'g': 'POINT (1 2)'::geometry} as g, 'POINT (3 4)'::geometry as p, '101'::bit as x union all select 1, 'five'::variant, null, null, null, null union all select 1, {'a': [1]}::variant, [], {'g': null}, null, null",
+            "create table bits as select 1 as id, ['01'::bit] as b",
+        ] { by_hand(c, sql) }
+        walk_all(c.clone(), "sold")
+        walk_all(c.clone(), "loose")
+        let s = State { folder: "" }
+        enter(mut s, c.clone(), "")
+        all_here(mut s)
+        open_named(mut s, "big")
+        all_here(mut s)
+        // A row far inside, with a blob and a span of time in it.
+        s.sorts = [("n", true)]
+        load_rows(mut s)
+        all_here(mut s)
+        s.selected = 1
+        s.column = 1
+        if may_type(mut s) is .Some(_) { wrong.push("a blob may be typed\n") }
+        s.column = 3
+        put(mut s, .Some("it's"))
+        s.selected = 2
+        remove_row(mut s)
+        save_here(mut s)
+        if s.save_problem != "" { wrong.push("${s.save_problem}\n") }
+        if bloodql.db.cell(s.grid.handle, 1, 3) != .Some("it's") || bloodql.db.cell(s.grid.handle, 2, 4) != .Some("24996") { wrong.push("${duck_row(s, 1)} and ${duck_row(s, 2)}\n") }
+        // Types that are shown as text are found by that text, but nobody can type them.
+        open_named(mut s, "sealed")
+        all_here(mut s)
+        for r in 0..3 { s.selected = r; s.column = 0; put(mut s, .Some("${r + 10}")) }
+        s.column = 1
+        if may_type(mut s) is .Some(_) { wrong.push("a variant may be typed\n") }
+        let before: Vec<str> = []
+        for r in 0..3 { before.push(duck_row(s, r)) }
+        save_here(mut s)
+        if s.save_problem != "" { wrong.push("sealed, ${s.save_problem}\n") }
+        for r in 0..3 { let now = duck_row(s, r); if now != "${r + 10}${before[r][1..before[r].len()]}" { wrong.push("${before[r]} became $now\n") } }
+        open_named(mut s, "bits")
+        all_here(mut s)
+        if locked(s) != .Some("A row here is found by all of its values, and those of b cannot be compared. New rows can be added.") { wrong.push("bits are locked with ${locked(s) ?? ""}\n") }
+        leave(mut s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

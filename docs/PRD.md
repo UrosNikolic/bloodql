@@ -682,6 +682,9 @@ MariaDB began as MySQL and has gone its own way since. The scenarios of MySQL ru
 | MARIA-14 | What only MariaDB can say gives no hidden value away |
 | MARIA-15 | No word that a server keeps for itself is written without quotes |
 | MARIA-16 | Every type and default that the form offers works |
+| MARIA-17 | The past of a table is one press away |
+| MARIA-18 | What is right in MariaDB is not underlined |
+| MARIA-19 | A page of the server names the right that is missing |
 
 ### SQLite
 

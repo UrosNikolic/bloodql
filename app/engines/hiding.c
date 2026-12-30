@@ -222,6 +222,12 @@ bool hidden_inside(const char *own, const char *p, size_t n) {
     while (i < n && isspace((unsigned char)p[i])) i++;
     if (i == n || (p[i] != '{' && p[i] != '[')) return false;
     for (; i < n; i++) {
+        // DuckDB writes a struct as {'email': …}, and leaves the quotes of a value as they are.
+        if (p[i] == '\'') {
+            const char *end = memchr(p + i + 1, '\'', n - i - 1);
+            if (end && end + 1 < p + n && end[1] == ':' && hidden_name(own, p + i + 1, (size_t)(end - p) - i - 1)) return true;
+            continue;
+        }
         if (p[i] != '"') continue;
         size_t from = ++i;
         while (i < n && p[i] != '"') i += p[i] == '\\' ? 2 : 1;
@@ -296,8 +302,10 @@ static Token *split(const char *sql, char engine, bool other, size_t *count, boo
         uint8_t kind = SIGN;
         size_t cut = 0;
         if (*p == '\'') { p = over_quote(p, engine == 'c' || (engine == 'm') != other); kind = TEXT; cut = 1; }
-        else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"' && !other)); kind = QUOTED; cut = 1; }
+        else if (*p == '"' || (*p == '`' && engine != 'p' && engine != 'd')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"' && !other)); kind = QUOTED; cut = 1; }
         else if (*p == '[' && engine == 's') { while (*p && *p != ']') p++; if (*p) p++; kind = QUOTED; cut = 1; }
+        // DuckDB finds a column by its number as well.
+        else if (engine == 'd' && *p == '#') { *odd = true; p++; }
         // What stands for a value in SQLite can have brackets and quotes of its own, and nothing gives one here.
         else if (engine == 's' && strchr("$@#:?", *p)) { *odd = true; p++; }
         else if (*p == '$' && engine != 'm') {
@@ -314,9 +322,9 @@ static Token *split(const char *sql, char engine, bool other, size_t *count, boo
             while (inner(*p)) p++;
             kind = WORD;
             size_t w = (size_t)(p - from);
-            if (engine == 'p' && w == 1 && *p == '\'' && strchr("eEbBxXnN", *from)) { p = over_quote(p, *from == 'e' || *from == 'E'); kind = TEXT; }
+            if ((engine == 'p' || engine == 'd') && w == 1 && *p == '\'' && strchr("eEbBxXnN", *from)) { p = over_quote(p, *from == 'e' || *from == 'E'); kind = TEXT; }
             // Names and texts written in codes can say anything.
-            if (engine == 'p' && w == 1 && (*from == 'u' || *from == 'U') && *p == '&') *odd = true;
+            if ((engine == 'p' || engine == 'd') && w == 1 && (*from == 'u' || *from == 'U') && *p == '&') *odd = true;
         } else if (isdigit((unsigned char)*p)) {
             bool riddle;
             p = over_number(p, &riddle);
@@ -333,7 +341,8 @@ static Token *split(const char *sql, char engine, bool other, size_t *count, boo
     t[n] = (Token){ "", 0, SIGN, false };
     // A query can stand behind AS too.
     static const char *const queries[] = { "select", "with", "table", "values", "materialized", "not", NULL };
-    for (size_t i = 1; i < n; i++) if (t[i].kind == WORD) t[i].label = sign(&t[i - 1], '.') || (is(&t[i - 1], "as") && !any(&t[i], queries));
+    static const char *const duck_queries[] = { "from", "pivot", "unpivot", "summarize", NULL };
+    for (size_t i = 1; i < n; i++) if (t[i].kind == WORD) t[i].label = sign(&t[i - 1], '.') || (is(&t[i - 1], "as") && !any(&t[i], queries) && !(engine == 'd' && any(&t[i], duck_queries)));
     *count = n;
     return t;
 }
@@ -405,7 +414,7 @@ static bool by_number(const Token *t, size_t n, char engine) {
             if (!deep && (sign(&t[i], ';') || any(&t[i], ends))) break;
             if (sign(&t[i], ',') && (!deep || is(&t[k], "on"))) { item = true; continue; }
             if (item && (sign(&t[i], '+') || sign(&t[i], '-'))) continue;
-            if (item && (t[i].kind == NUMBER || (engine == 'c' && is(&t[i], "all")))) return true;
+            if (item && (t[i].kind == NUMBER || ((engine == 'c' || engine == 'd') && is(&t[i], "all")))) return true;
             item = false;
         }
     }
@@ -476,6 +485,34 @@ static bool trino_tells(const char *own, const Token *t, size_t n, size_t first)
     return false;
 }
 
+// What only DuckDB has. It summarizes every column of a table, runs a text as a query, keeps the smallest and largest value of
+// each block, and writes files that forget where a value came from.
+static bool duck_tells(const char *own, const Token *t, size_t n, size_t first) {
+    static const char *const shows[] = { "query", "json_execute_serialized_sql", "from_substrait*", "postgres_query", "mysql_query", "sqlite_query", "odbc_query", "pragma_storage_info", "storage_info",
+        "parquet_metadata", "parquet_bloom_probe", "struct_extract_at", "struct_values", "duckdb_logs*", "duckdb_prepared_statements", "duckdb_variables", "duckdb_live_query_metrics", NULL };
+    static const char *const keyed[] = { "struct_*", "array_extract", "list_extract", "list_element", "element_at", "map_*", NULL };
+    if (is(&t[first], "copy") || is(&t[first], "export")) return true;
+    for (size_t i = first; i < n; i++) {
+        const Token *one = &t[i], *next = &t[i + 1];
+        if (is(one, "summarize") || (is(one, "on") && sign(next, '*'))) return true;
+        if (is(one, "create")) for (size_t k = i + 1; k < i + 5 && k < n; k++) if (is(&t[k], "macro")) return true;
+        if (!is_name(one)) continue;
+        if (one->n >= 9 && !strncasecmp(one->p, "fts_main_", 9)) return true;
+        if (sign(next, '(') && named(one->p, one->n, shows)) return true;
+        // Some of them are views as well, and a pragma needs no brackets.
+        if (one->n != 5 && named(one->p, one->n, shows)) return true;
+        if (sign(next, '(') && named(one->p, one->n, keyed)) for (size_t k = i + 2, deep = 1; k < n && deep; k++) {
+            if (sign(&t[k], '(')) deep++; else if (sign(&t[k], ')')) deep--; else if (t[k].kind == TEXT && hidden_here(own, t[k].p, t[k].n, 'd')) return true;
+        }
+    }
+    return false;
+}
+
+static bool among(const Token *t, const size_t *rows, size_t count, const Token *one) {
+    for (size_t k = 0; k < count; k++) if (t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) return true;
+    return false;
+}
+
 static const char *tells(const char *own, const char *sql, char engine, bool other) {
     static const char *const starts[] = { "select", "distinct", "all", "returning", "output", NULL };
     static const char *const elsewhere[] = { "where", "on", "having", "order", "group", "limit", "window", "using", "qualify", "prewhere", "offset", "fetch", "values", "sample", NULL };
@@ -510,10 +547,11 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     // Whatever stands behind `explain` is what counts.
     if (engine != 't' && (is(&t[first], "explain") || is(&t[first], "describe") || is(&t[first], "desc"))) {
         static const char *const reads[] = { "select", "with", "table", "values", "insert", "replace", "update", "delete", "create", "alter", NULL };
+        static const char *const duck_reads[] = { "from", "pivot", "unpivot", "summarize", "copy", "merge", NULL };
         // MySQL explains with these as well, and otherwise they tell about a table.
         static const char *const asked[] = { "select", "with", "insert", "replace", "update", "delete", NULL };
         size_t at = first + 1;
-        while (at < n && !any(&t[at], is(&t[first], "explain") ? reads : asked)) at++;
+        while (at < n && !any(&t[at], is(&t[first], "explain") ? reads : asked) && !(engine == 'd' && any(&t[at], duck_reads))) at++;
         if (at < n) {
             first = at;
             for (opens = 0; sign(&t[at - 1], '('); at--) opens++;
@@ -533,6 +571,15 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         if (is(&t[i], "alter")) alters = true;
     }
     bool reads = is(&t[first], "select") || is(&t[first], "with") || is(&t[first], "table") || is(&t[first], "values");
+    // What `with a as (…)` stands in front of can be a change as well.
+    if (is(&t[first], "with")) for (size_t i = first + 1, deep = 0; i < n; i++) {
+        static const char *const asks[] = { "select", "from", "table", "values", NULL };
+        if (sign(&t[i], '(')) deep++;
+        else if (sign(&t[i], ')') && deep) deep--;
+        else if (deep) continue;
+        else if (any(&t[i], asks)) break;
+        else if (is(&t[i], "insert") || is(&t[i], "update") || is(&t[i], "merge") || is(&t[i], "delete")) { reads = false; inserts = is(&t[i], "insert"); updates = is(&t[i], "update"); break; }
+    }
     // SQL Server takes another statement right behind SET, and a variable can keep what a SELECT finds.
     bool sets_one = is(&t[first], "set") && engine != 't' && !selects;
     bool looks = is(&t[first], "show") || is(&t[first], "describe") || is(&t[first], "desc") || is(&t[first], "pragma") || sets_one || is(&t[first], "explain");
@@ -571,6 +618,7 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     }
     // Rows as one text have no columns that could be left out.
     if (engine == 'r' && !why && trino_tells(own, t, n, first)) why = SHOW_FIRST;
+    if (engine == 'd' && !why && duck_tells(own, t, n, first)) why = SHOW_FIRST;
     // Stopping a query is all that this one does.
     bool stops = engine == 'r' && first + 5 < n && is(&t[first], "call") && called(&t[first + 1], "system") && called(&t[first + 3], "runtime") && called(&t[first + 5], "kill_query");
     if (engine == 'c') for (size_t i = 2; i + 1 < n && !why; i++) if (is(&t[i], "format") && is_name(&t[i + 1]) && (i + 2 == n || sign(&t[i + 2], ';') || is(&t[i + 2], "settings"))) why = SHOW_FIRST;
@@ -615,17 +663,18 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         bool compares = is(one, "from") && is(last, "distinct") && (is(&t[i - 2], "is") || (is(&t[i - 2], "not") && is(&t[i - 3], "is")));
         // PostgreSQL and MySQL have TABLE users for SELECT * FROM users.
         static const char *const goes_on[] = { "union", "intersect", "except", "all", "distinct", "as", NULL };
-        if ((engine == 'p' || engine == 'm' || engine == 'r') && is(one, "table") && i > first && !listing[deep] && is_name(&t[i + 1])
+        if ((engine == 'p' || engine == 'm' || engine == 'r' || engine == 'd') && is(one, "table") && i > first && !listing[deep] && is_name(&t[i + 1])
             && (sign(last, '(') || sign(last, ')') || any(last, goes_on) || (inserts && is_name(last) && !is(last, "into")))) why = SHOW_FIRST;
-        // ClickHouse takes FROM users for SELECT * FROM users, unless SELECT comes behind it.
-        if (engine == 'c' && is(one, "from") && (i == first || sign(last, '(') || sign(last, ')') || any(last, goes_on)) && (state[deep] != LIST)) {
+        // ClickHouse and DuckDB take FROM users for SELECT * FROM users, unless SELECT comes behind it.
+        if (engine == 'd' && is(one, "from") && inserts && i > first && !listing[deep] && is_name(last)) why = SHOW_FIRST;
+        if ((engine == 'c' || engine == 'd') && is(one, "from") && (i == first || sign(last, '(') || sign(last, ')') || any(last, goes_on)) && (state[deep] != LIST)) {
             size_t k = i, inner_deep = 0;
             for (; k < n; k++) {
                 if (sign(&t[k], '(')) inner_deep++;
                 else if (sign(&t[k], ')') && !inner_deep--) break;
                 else if (!inner_deep && (sign(&t[k], ';') || any(&t[k], sets) || is(&t[k], "select"))) break;
             }
-            if ((k >= n || !is(&t[k], "select")) && (deep > opens || joined || by_number(t, n, engine))) why = SHOW_FIRST;
+            if ((k >= n || !is(&t[k], "select")) && (deep > opens || joined || (engine == 'd' && i != first && !reads) || by_number(t, n, engine))) why = SHOW_FIRST;
         }
         if (is(one, "select") || is(one, "returning") || (engine == 't' && is(one, "output"))) { state[deep] = LIST; listing[deep] = 1; }
         else if (is(one, "from") && !compares && state[deep] != ARGS) { state[deep] = FROM; listing[deep] = 0; }
@@ -699,7 +748,14 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         }
         // `with a as (`
         bool queried = is(next, "as") && (sign(&t[i + 2], '(') || (is(&t[i + 2], "materialized") && sign(&t[i + 3], '(')) || (is(&t[i + 2], "not") && is(&t[i + 3], "materialized")));
-        if (engine == 'p' && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET && sign(next, '=')))
+        if (engine == 'd' && place[i] != FROM && sign(next, '.')) {
+            // `email.upper()`, and a part of a hidden column under a name of its own. Before a table's own column it is only the table.
+            bool table = among(t, rows, row_count, one) && (from == i || !among(t, rows, row_count, &t[i - 2]));
+            if ((table && is_name(&t[i + 2]) && sign(&t[i + 3], '(')) || (!table && hidden_here(own, one->p, one->n, engine))) why = SHOW_FIRST;
+        }
+        // `main.users` is a whole row, too.
+        if (engine == 'd' && place[i] != FROM && from != i && !sign(next, '.') && !sign(next, '(') && !among(t, rows, row_count, &t[i - 2]) && among(t, rows, row_count, one)) why = SHOW_FIRST;
+        if ((engine == 'p' || engine == 'd') && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET && sign(next, '=')))
             for (size_t k = 0; k < row_count; k++)
                 if (rows[k] != i && part[rows[k]] == part[i] && t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) why = SHOW_FIRST;
         if (why || sign(next, '.') || !hidden_here(own, one->p, one->n, engine)) continue;

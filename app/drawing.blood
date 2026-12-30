@@ -19,7 +19,7 @@ struct Quill {
 enum QuillDo { Table(u64), Field(u64, str), Fresh(u64), Typed(ui.FieldChange), Focus, Keep, Drop(u64, str), Room(i64, i64) }
 
 /// A link whose table has to be read first, since SQLite writes the whole table again for it.
-struct Wire { ticket: u64 = 0, change: Option<bloodql.changes.Change> = .None }
+struct Wire { ticket: u64 = 0, change: Option<bloodql.changes.Change> = .None, said: str = "" }
 
 /// How near the pointer has to be to the edge of a column to draw a line from there.
 priv const REACH: f32 = 9.0
@@ -109,6 +109,7 @@ fn wire_done(mut s: State, node: u64, field: u64) needs { bloodql.db.Engines } {
         let work = bloodql.db.Statement { sql: "select sql from sqlite_schema where type = 'table' and name = ?1", values: [.Some(n.name.clone())], ours: true }
         s.wire.ticket = ask(mut s, move work, 1)
         s.wire.change = .Some(move c)
+        s.wire.said = ""
         return
     }
     let _ = put_waiting(mut s, move c, "$from will point at $there")
@@ -132,8 +133,14 @@ fn wire_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     if done.ticket == 0 || done.ticket != s.wire.ticket { return false }
     s.wire.ticket = 0
     let .Some(c) = s.wire.change.take() else { return true }
-    if done.status != .Ok || done.rows == 0 { tell(mut s, "This table could not be read, so nothing was linked"); return true }
+    if done.status != .Ok || done.rows == 0 { tell(mut s, "This table could not be read, so nothing was changed"); return true }
     let one = c
+    if s.wire.said != "" {
+        for f in bloodql.catalog.facts(done.handle, done.rows) { if f.section == "Definition" { one.script = f.value.clone() } }
+        if one.script == "" { tell(mut s, "This table could not be read, so nothing was changed"); return true }
+        let _ = put_waiting(mut s, move one, s.wire.said.clone())
+        return true
+    }
     one.script = bloodql.db.cell(done.handle, 0, 0) ?? ""
     let text = "${one.table}.${std.text.join(one.columns, ", ")} will point at ${std.text.replace(std.text.replace(one.to, "\"", ""), " (", ".")}"
     if std.text.ends_with(text, ")") { text = text[0..text.len() - 1].clone() }
@@ -142,7 +149,17 @@ fn wire_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
 }
 
 /// Adds a change to those that wait, unless it cannot work at all.
-priv fn put_waiting(mut s: State, move c: bloodql.changes.Change, text: str) -> bool {
+priv fn put_waiting(mut s: State, move c: bloodql.changes.Change, text: str) -> bool needs { bloodql.db.Engines } {
+    // DuckDB may have to write the table again, for which its script is needed.
+    if kind_of(s) == .DuckDb && c.script == "" {
+        if s.wire.ticket != 0 { tell(mut s, "The change before this one is still being prepared. Try again."); return false }
+        let .Some(i) = real_table(s, c.schema, c.table) else { return false }
+        let work = bloodql.catalog.inside_statement(.DuckDb, s.has.objects[i], .Own)
+        s.wire.ticket = ask(mut s, move work, 1_000)
+        s.wire.change = .Some(move c)
+        s.wire.said = text.clone()
+        return s.wire.ticket != 0
+    }
     trace_from(mut s)
     s.changes.push(move c)
     let all: Vec<bloodql.changes.Change> = []
@@ -214,7 +231,7 @@ priv fn quill_place(s: State, q: Quill, i: u64) -> (f32, f32, f32) {
     (n.x * z + s.map.x, (n.y + line) * z + s.map.y, 30.0)
 }
 
-fn quill_keep(mut s: State) {
+fn quill_keep(mut s: State) needs { bloodql.db.Engines } {
     let .Some(q) = s.quill.clone() else { return }
     let text = std.text.trim(q.name.value).clone()
     let from = bloodql.changes.Change { connection: q.connection.clone(), schema: q.schema.clone(), table: q.table.clone(), what: .NameTable }
@@ -254,7 +271,7 @@ fn quill_keep(mut s: State) {
     }
 }
 
-fn draw_do(mut s: State, move what: QuillDo, mut c: ui.Cmds<Msg>) needs { std.sys.Fs } {
+fn draw_do(mut s: State, move what: QuillDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Fs } {
     match move what {
         .Table(i) => quill_open(mut s, i, .Table, "", mut c)
         .Field(i, name) => quill_open(mut s, i, .Field, name, mut c)

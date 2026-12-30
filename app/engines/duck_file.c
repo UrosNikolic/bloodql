@@ -187,6 +187,7 @@ static void say_why(const DuckFile *f, const char *why, Result *r) {
         result_fail(r, BQL_LOST, text);
     } else if (S_ISDIR(about.st_mode)) result_fail(r, BQL_LOST, "This is a folder and not a file.");
     else if (access(f->path, R_OK) != 0) result_fail(r, BQL_LOST, "You may not read this file.");
+    else if (why && strstr(why, "not a valid DuckDB database file")) result_fail(r, BQL_LOST, "This is not a DuckDB file.");
     else {
         duck_failure(r, why ? why : "DuckDB could not open this file.", NULL);
         r->status = BQL_LOST;

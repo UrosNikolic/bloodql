@@ -130,7 +130,7 @@ select section, name, kind, detail, value, note from (
     union all
     select 6, x.spot, 'Storage', x.name, '', '', x.value, null from duckdb_secrets() e cross join lateral (values (1, 'Kind', e.type), (2, 'Provider', e.provider), (3, 'Used for', array_to_string(e.scope, ', ')), (4, 'Kept', if(e.persistent, 'on this computer', 'until the file is closed'))) x(spot, name, value) where current_setting('enable_external_access') and e.name = $2 and $3 = 'secret' and x.value <> ''
     union all
-    select 7, 0, 'Definition', '', '', '', case
+    select 7, 0, 'Definition', '', '', 'in one line', case
         when $3 in ('table', 'view') then (select string_agg(rtrim(sql, ';') || ';', chr(10) || chr(10) order by spot, name) from (select 0 as spot, '' as name, sql from rel union all select 1, index_name, sql from ix union all select 2, trigger_name, sql from trg))
             || coalesce((select chr(10) || chr(10) || string_agg(line, chr(10) order by spot) from (
                 select 0 as spot, 'comment on ' || kind || ' ' || $4 || ' is ''' || replace(comment, '''', '''''') || ''';' as line from rel where comment is not null
@@ -220,7 +220,9 @@ pub fn duck_type(text: str) -> str {
             at += 1
             while at < text.len() && text.byte(at) != b { at += 1 }
             if at < text.len() { at += 1 }
-            out.push(text[from..at])
+            // It quotes every word that means something anywhere, such as "level".
+            let whole = b == '"' && name_next && !(at < text.len() && text.byte(at) == '"') && text.byte(from - 1) != '"'
+            if whole { out.push(easy_name(.DuckDb, text[from + 1..at - 1].clone())) } else { out.push(text[from..at]) }
             // A doubled quote goes on right behind.
             if b == '"' && !(at < text.len() && text.byte(at) == '"') { name_next = false }
             continue
@@ -242,15 +244,30 @@ pub fn duck_type(text: str) -> str {
     out
 }
 
+/// DuckDB writes a table into one line. Here every column gets its own, and so does every rule.
+pub fn duck_lines(script: str) -> str {
+    if !std.text.starts_with(script, "CREATE TABLE ") { return script.clone() }
+    let all = bloodql.ddl.definitions(script)
+    if all.len() == 0 { return script.clone() }
+    let head = std.text.trim(script[0..all[0].from]).clone()
+    if !std.text.ends_with(head, "(") { return script.clone() }
+    let parts: Vec<str> = []
+    for d in all { parts.push(script[d.from..d.to].clone()) }
+    "${std.text.trim(head[0..head.len() - 1])} (\n    ${std.text.join(parts, ",\n    ")}\n${std.text.trim(script[all[all.len() - 1].to..script.len()])}"
+}
+
 test "DUCK-03 a schema with several parts and a type with its own names are written right" {
     let wrong = ""
     for (schema, sql, easy) in [("main", "\"main\"", "main"), ("stock.cold", "\"stock\".\"cold\"", "stock.cold"), ("\"a.b\".Cold", "\"a.b\".\"Cold\"", "\"a.b\".\"Cold\""), ("\"o\"\"dd\"", "\"o\"\"dd\"", "\"o\"\"dd\"")] {
         if space_in(.DuckDb, schema) != sql || easy_space(.DuckDb, schema) != easy { wrong.push("$schema gives ${space_in(.DuckDb, schema)} and ${easy_space(.DuckDb, schema)}\n") }
     }
-    for (given, goes) in [("STRUCT(\"Big One\" INTEGER, Upper VARCHAR, low ENUM('It''s', 'B\"x'))[]", "struct(\"Big One\" integer, Upper varchar, low enum('It''s', 'B\"x'))[]"), ("MAP(VARCHAR, STRUCT(A DECIMAL(8,2), B TIMESTAMP WITH TIME ZONE))", "map(varchar, struct(A decimal(8,2), B timestamp with time zone))"), ("UNION(Num INTEGER, \"a\"\"B\" ENUM('X'))", "union(Num integer, \"a\"\"B\" enum('X'))"), ("decimal(8,2)", "decimal(8,2)")] {
+    for (given, goes) in [("STRUCT(\"Big One\" INTEGER, Upper VARCHAR, low ENUM('It''s', 'B\"x'))[]", "struct(\"Big One\" integer, Upper varchar, low enum('It''s', 'B\"x'))[]"), ("MAP(VARCHAR, STRUCT(A DECIMAL(8,2), B TIMESTAMP WITH TIME ZONE))", "map(varchar, struct(A decimal(8,2), B timestamp with time zone))"), ("STRUCT(\"level\" VARCHAR, \"select\" INTEGER, \"x\"\"y\" DATE)", "struct(level varchar, \"select\" integer, \"x\"\"y\" date)"), ("UNION(Num INTEGER, \"a\"\"B\" ENUM('X'))", "union(Num integer, \"a\"\"B\" enum('X'))"), ("decimal(8,2)", "decimal(8,2)")] {
         if duck_type(given) != goes { wrong.push("$given gives ${duck_type(given)}\n") }
     }
     assert wrong == ""
+    let script = "CREATE TABLE s.t(id INTEGER PRIMARY KEY, k ENUM('a,b', ')') DEFAULT('x') NOT NULL, FOREIGN KEY (a, b) REFERENCES u(a, b));\n\nCREATE INDEX i ON s.t(k);"
+    assert duck_lines(script) == "CREATE TABLE s.t (\n    id INTEGER PRIMARY KEY,\n    k ENUM('a,b', ')') DEFAULT('x') NOT NULL,\n    FOREIGN KEY (a, b) REFERENCES u(a, b)\n);\n\nCREATE INDEX i ON s.t(k);"
+    assert duck_lines("CREATE VIEW v AS SELECT 1;") == "CREATE VIEW v AS SELECT 1;"
     // Every other database keeps a dot inside of the name.
     assert space_in(.Postgres, "a.b") == "\"a.b\""
 }

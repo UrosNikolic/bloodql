@@ -41,7 +41,18 @@ void duck_failure(Result *r, const char *why, const char *sql) {
     const char *from = known ? kind + strlen(" Error: ") : why;
     while (end > from && (end[-1] == '\n' || end[-1] == ' ')) end--;
     char *said = copy_bytes((const uint8_t *)from, (size_t)(end - from));
-    result_fail(r, BQL_ERROR, said);
+    // "... because key "customer_id: 1" is still referenced by a foreign key in a different table. If this is ..."
+    const char *held = strstr(said, " is still referenced by a foreign key"), *key = held ? strstr(said, "because key \"") : NULL;
+    char *more = strstr(said, " If this is an unexpected constraint violation");
+    if (key && key < held) {
+        char text[600];
+        key += strlen("because key \"");
+        snprintf(text, sizeof text, "Other rows still link to this one, through %.*s. Until they are gone DuckDB keeps it from being deleted, and also its lists, structs and indexed columns from being changed.", (int)(held - key - 1 < 300 ? held - key - 1 : 300), key);
+        result_fail(r, BQL_ERROR, text);
+    } else {
+        if (more) *more = 0;
+        result_fail(r, BQL_ERROR, said);
+    }
     free(said);
     if (known) { free(r->code); r->code = copy_bytes((const uint8_t *)why, (size_t)(kind - why)); }
     if (strstr(why, "in read-only mode")) { free(r->code); r->code = copy_text("reading"); }

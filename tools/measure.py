@@ -3363,7 +3363,7 @@ def table_tabs(display, mouse, system, env):
 
     def tabs():
         """The names on the tabs, in the top bar."""
-        return [n["name"] for n in h.tree() if n["role"] == "button" and n["box"][1] < 12 and n["box"][0] > 40 and n["name"] and n["box"][2] > 60]
+        return [n["name"] for n in h.tree() if n["role"] == "button" and n["box"][1] < 12 and n["box"][0] > 40 and n["name"] and n["box"][2] > 60 and not n["name"].startswith("Review")]
 
     def shows(table):
         return h.until(lambda: any(n["name"] == f"Rows of {table}" for n in h.tree()), 4)
@@ -3427,6 +3427,43 @@ def table_tabs(display, mouse, system, env):
         h.press("Close the others")
         time.sleep(0.5)
         confirm("TAB-15", "Close the others leaves one", tabs() == ["notes"] and shows("notes"), tabs())
+        # What waits for the review marks the tab, and every tab has its own page.
+        write("", "Right", "Return")
+        control("a")
+        write("changed", "Return")
+        held("orders")
+        shows("orders")
+        h.press("Structure")
+        inside = h.sees("Indexes") or h.sees("Definition")
+        h.look("table-tabs-owes")
+        control("Tab")
+        rows = shows("notes") and h.sees("Review")
+        h.look("table-tabs-changed")
+        control("Tab")
+        confirm("TAB-17", "Each tab has its own page, and an edit waits in the one it was made in", inside and rows and h.until(lambda: not any(n["name"] == "Rows of orders" for n in h.tree()), 2), h.words()[:500])
+        h.press("Rows", True)
+        shows("orders")
+        # A tab that is pulled out of the bar becomes a window of its own.
+        x, y = on("orders", False)
+        mouse.move(x, y)
+        time.sleep(0.2)
+        mouse.button(1)
+        for k in range(1, 18):
+            mouse.move(x + k * 6, y + k * 18)
+            time.sleep(0.015)
+        time.sleep(0.2)
+        h.look("table-tabs-pull")
+        mouse.button(0)
+        time.sleep(1.5)
+        h.look("table-tabs-pulled")
+        many = json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout)
+
+        def names(node):
+            return ([node["name"]] if node.get("pid") else []) + [n for c in node.get("nodes", []) + node.get("floating_nodes", []) for n in names(c)]
+
+        confirm("TAB-17", "A tab pulled out of the bar becomes a window of its own", sorted(names(many)) == ["notes · Hands · BloodQL", "orders · Hands · BloodQL"], names(many))
+        subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
+        time.sleep(0.8)
         held("orders")
         shows("orders")
         time.sleep(1.2)

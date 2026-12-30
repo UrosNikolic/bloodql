@@ -47,3 +47,5 @@ bool wire_send(Wire *w, const void *data, size_t len);
 // Reads what has arrived, at least one byte. Returns 0 when the connection is over.
 size_t wire_some(Wire *w, void *out, size_t room);
 bool wire_exactly(Wire *w, void *out, size_t len);
+// Whether the line just ended because the other side wants a client certificate, or another one. Asked right after reading failed.
+bool wire_papers_refused(const Wire *w, bool *sent);

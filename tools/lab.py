@@ -152,7 +152,7 @@ def mysql(name, *arguments, database="shop", **options):
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
-    return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, "mariadb" if is_mariadb(name) else "mysql", "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
+    return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, *(["mariadb", "--skip-ssl"] if is_mariadb(name) else ["mysql"]), "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
 
 
 def clickhouse(name, *arguments, database="shop", **options):
@@ -552,9 +552,12 @@ def up(name):
         docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:3306",
                "-e", f"MARIADB_ROOT_PASSWORD={PASSWORD}", "-e", "MARIADB_DATABASE=shop", image,
                "--innodb-flush-log-at-trx-commit=0", "--ssl-cert=/etc/mysql/lab.crt", "--ssl-key=/etc/mysql/lab.key",
+               # The oldest knows no authority, so it refuses every client certificate.
+               *([] if name == "ma106" else ["--ssl-ca=/etc/mysql/clients.crt"]),
                # Off unless somebody turns it on, as most servers have it. The oldest and the newest have it on.
                f"--performance-schema={'ON' if name in ('ma106', 'ma131') else 'OFF'}")
         use_certificate(name, "good")
+        docker("cp", os.path.join(CERTIFICATES, "ca.crt"), f"{container(name)}:/etc/mysql/clients.crt")
         docker("start", container(name))
         wait_until_ready(name)
         with open(os.path.join(ROOT, "lab", "shop.mysql.sql")) as f:

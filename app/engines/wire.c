@@ -438,6 +438,18 @@ size_t wire_some(Wire *w, void *out, size_t room) {
     return n;
 }
 
+bool wire_papers_refused(const Wire *w, bool *sent) {
+    if (!w->ssl) return false;
+    *sent = SSL_get_certificate(w->ssl) != NULL;
+    // With TLS 1.3 this only arrives after the line seemed open.
+    switch (ERR_GET_REASON(ERR_peek_last_error())) {
+        case SSL_R_TLSV1_ALERT_UNKNOWN_CA: case SSL_R_SSLV3_ALERT_BAD_CERTIFICATE: case SSL_R_SSLV3_ALERT_UNSUPPORTED_CERTIFICATE:
+        case SSL_R_SSLV3_ALERT_CERTIFICATE_REVOKED: case SSL_R_SSLV3_ALERT_CERTIFICATE_EXPIRED: case SSL_R_SSLV3_ALERT_CERTIFICATE_UNKNOWN:
+        case SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED: return true;
+        default: return false;
+    }
+}
+
 bool wire_exactly(Wire *w, void *out, size_t len) {
     char *p = out;
     while (len) {

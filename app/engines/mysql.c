@@ -220,6 +220,16 @@ static bool refuse(Result *r, const char *why) {
     return false;
 }
 
+// The line ended before the server said a word about the user.
+static bool hung_up(Conn *c, Result *r) {
+    bool sent = false;
+    if (!wire_papers_refused(&c->wire, &sent)) return refuse(r, "The server hung up while signing in.");
+    refuse(r, sent ? "The server does not accept the client certificate of this connection." : "The server asks for a client certificate. Choose one on the Encryption page of this connection.");
+    free(r->code);
+    r->code = copy_text("certificate");
+    return false;
+}
+
 // Whether nobody can stand between here and the server, because it is this computer or SSH leads there.
 static bool nobody_between(const Session *s) {
     if ((s->ssh && *s->ssh) || (s->proxy_command && *s->proxy_command)) return true;
@@ -238,7 +248,7 @@ static bool send_locked(Conn *c, Session *s, const char *password, const uint8_t
         r->code = copy_text("tls");
         return false;
     }
-    if (!transmit(c, &ask, 1) || !receive(c)) return refuse(r, "The server hung up while signing in.");
+    if (!transmit(c, &ask, 1) || !receive(c)) return hung_up(c, r);
     if (kind(c) != 1) return refuse(r, "The server did not send its key, so the password was not sent. Turn encryption on.");
     size_t n = strlen(password) + 1;
     uint8_t *mixed = malloc(n);
@@ -257,12 +267,12 @@ static bool send_locked(Conn *c, Session *s, const char *password, const uint8_t
     OPENSSL_cleanse(mixed, n);
     free(mixed);
     if (!ok) return refuse(r, "The server's key could not be used, so the password was not sent. Turn encryption on.");
-    return transmit(c, out, size) || refuse(r, "The server hung up while signing in.");
+    return transmit(c, out, size) || hung_up(c, r);
 }
 
 // PAM waits for the password without a word, and may ask one question after another behind it. Nobody is here to answer those.
 static bool talk(Conn *c, const char *password, Result *r) {
-    if (!transmit(c, password, strlen(password) + 1) || !receive(c)) return refuse(r, "The server hung up while signing in.");
+    if (!transmit(c, password, strlen(password) + 1) || !receive(c)) return hung_up(c, r);
     if (kind(c) == 0) { c->talked = true; return true; }
     if (kind(c) == 0xff) {
         complain(c, r, NULL);
@@ -331,7 +341,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
             r->code = copy_text("tls");
             goto done;
         }
-        if (!transmit(c, out, n)) { refuse(r, "The server hung up while signing in."); goto done; }
+        if (!transmit(c, out, n)) { hung_up(c, r); goto done; }
         if (!wire_encrypt(&c->wire, s, r)) goto done;
     }
     if (strcmp(plugin, "mysql_native_password") != 0) strcpy(plugin, "caching_sha2_password");
@@ -341,11 +351,11 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
     n += 1 + proof;
     if (*database) n += (size_t)sprintf((char *)out + n, "%s", database) + 1;
     n += (size_t)sprintf((char *)out + n, "%s", plugin) + 1;
-    if (!transmit(c, out, n)) { refuse(r, "The server hung up while signing in."); goto done; }
+    if (!transmit(c, out, n)) { hung_up(c, r); goto done; }
 
     for (int step = 0; step < 8 && !ok; step++) {
         if (c->talked) { ok = true; break; }
-        if (!receive(c)) { refuse(r, "The server hung up while signing in."); break; }
+        if (!receive(c)) { hung_up(c, r); break; }
         uint8_t what = kind(c);
         if (what == 0) {
             ok = true;
@@ -374,7 +384,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
                 uint8_t challenge[32];
                 memcpy(challenge, q.p, 32);
                 // It tells how the password is kept only when it is asked, with nothing.
-                if (!transmit(c, "", 0) || !receive(c)) { refuse(r, "The server hung up while signing in."); break; }
+                if (!transmit(c, "", 0) || !receive(c)) { hung_up(c, r); break; }
                 q = packet(c);
                 if (kind(c) == 1) number(&q, 1);
                 if (!maria_parsec(password, challenge, q.p, (size_t)(q.end - q.p), reply)) { refuse(r, "The server asked for the password in a way BloodQL does not know."); break; }

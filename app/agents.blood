@@ -414,7 +414,7 @@ priv fn describe(mut s: Server, c: bloodql.connection.Connection, wanted: str) -
     let facts = bloodql.catalog.facts(done.handle, done.rows)
     bloodql.db.Engines.free(done.handle)
     let known = o.clone()
-    for one in [bloodql.catalog.script_statement(c.kind, o), bloodql.catalog.use_statement(c.kind, o)] { if one is .Some(more) {
+    for one in [bloodql.catalog.script_statement(c.kind, o, has.server), bloodql.catalog.use_statement(c.kind, o)] { if one is .Some(more) {
         // Not every user may see these. The rest is still useful.
         let second: Option<bloodql.db.Outcome> = try { .Some(run(mut s, c, .Read, 100, [more.clone()])?) } catch { No { why } => {
             let .Some(really) = bloodql.catalog.trino_corrected(c.kind, o, why) else { continue }
@@ -468,7 +468,7 @@ priv fn side(mut s: Server, c: bloodql.connection.Connection, wanted: str) -> bl
         let done = match got { .Some(one) => one, .None => run(mut s, c, .Read, 20_000, [bloodql.catalog.inside_statement(c.kind, o, c.side())])? }
         let facts = bloodql.catalog.facts(done.handle, done.rows)
         bloodql.db.Engines.free(done.handle)
-        if bloodql.catalog.script_statement(c.kind, o) is .Some(more) {
+        if bloodql.catalog.script_statement(c.kind, o, has.server) is .Some(more) {
             if (try run(mut s, c, .Read, 100, [more.clone()])).ok() is .Some(second) {
                 bloodql.catalog.add_script(mut facts, second)
                 bloodql.db.Engines.free(second.handle)
@@ -484,7 +484,7 @@ priv fn compare(mut s: Server, c: bloodql.connection.Connection, args: std.json.
     if text_of(args, "with") == "" { fail No { why: "Say what to compare with, a connection in with or a day in since." } }
     let other = find(s, text_of(args, "with"))?
     if other.agents == .Off { fail No { why: "Agents may not use ${other.name}. The person can allow it in BloodQL, under Agents." } }
-    if other.kind != c.kind || other.is_convex() != c.is_convex() { fail No { why: "${c.name} is ${if c.is_service() { c.engine() } else { engine_name(c.kind) }} and ${other.name} is ${if other.is_service() { other.engine() } else { engine_name(other.kind) }}. Only two of the same kind can be compared." } }
+    if other.kind != c.kind || other.is_convex() != c.is_convex() { fail No { why: "${c.name} is ${c.engine()} and ${other.name} is ${other.engine()}. Only two of the same kind can be compared." } }
     if c.is_convex() {
         if other.id == c.id { fail No { why: "These are the same deployment. Say which other one to match in with." } }
         let mine = project(mut s, c)?
@@ -497,7 +497,7 @@ priv fn compare(mut s: Server, c: bloodql.connection.Connection, args: std.json.
     let has = contents(mut s, other)?
     if wanted == "" { for one in has.schemas { if one == mine.schema { wanted = one.clone() } } }
     let model = side(mut s, other, wanted)?
-    differences(c, bloodql.compare.between(c.kind, mine, model))
+    differences(c, bloodql.compare.between(c.kind, mine, model, server_of(mut s, c)?))
 }
 
 /// What the code of a Convex project says about its deployment.
@@ -603,8 +603,6 @@ priv fn first_word(sql: str) -> str {
     sql[t.from..t.to].clone()
 }
 
-priv fn engine_name(k: bloodql.db.Kind) -> str { k.name() }
-
 priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let c = readable(s, args)?
     if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
@@ -635,7 +633,7 @@ priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
     if work.len() == 0 { fail No { why: "Say what to change." } }
     if c.is_convex() { if doomed(mut s, c, work[0].sql) is .Some(why) { fail No { why: why.clone() } } }
     let lone = false
-    for one in work { if c.kind == .Postgres && stands_alone(one.sql) { lone = true } }
+    for one in work { if c.kind == .Postgres && (stands_alone(one.sql) || work.len() == 1 && adds_value(one.sql)) { lone = true } }
     if lone && work.len() > 1 { fail No { why: "One of these cannot run together with anything else on PostgreSQL, such as create database, vacuum or anything concurrently. Propose it on its own." } }
     allowed(s, r)?
     let all = ""
@@ -657,6 +655,12 @@ priv fn doomed(mut s: Server, c: bloodql.connection.Connection, sql: str) -> Opt
     let why: Option<str> = if done.status == .Error && done.failure.code != "8" { .Some(done.failure.message.clone()) } else { .None }
     bloodql.db.Engines.free(done.handle)
     why
+}
+
+/// `alter type … add value`, which PostgreSQL before 12 refuses inside of a transaction. By itself it needs none anywhere.
+priv fn adds_value(sql: str) -> bool {
+    let words = std.text.split(std.text.lower(sql), " ")
+    std.text.starts_with(std.text.lower(std.text.trim(sql)), "alter type ") && std.Vec.contains(words, "add") && std.Vec.contains(words, "value")
 }
 
 /// Whether PostgreSQL refuses to run this inside of a transaction.
@@ -699,7 +703,7 @@ test "AGENT-24 what cannot run in a transaction is known by its words" {
 
 priv fn add(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let link = text_of(args, "link")
-    let .Some((c, password)) = bloodql.connection.from_link(link) else { fail No { why: "This is not a link BloodQL knows. It looks like postgres://user@host:5432/database, the Cloud URL of a Convex deployment, or the path of a SQLite or DuckDB file." } }
+    let .Some((c, password)) = bloodql.connection.from_link(link) else { fail No { why: "This is not a link BloodQL knows. It looks like postgres://user@host:5432/database, the Cloud URL of a Convex deployment, or the path of a SQLite file." } }
     if c.is_service() && (password != "" || text_of(args, "token") != "" || text_of(args, "password") != "") { fail No { why: "Leave the ${c.secret()} out. The person types it in BloodQL." } }
     if password != "" { fail No { why: "Leave the password out of the link. The person types it in BloodQL." } }
     if text_of(args, "name") != "" { c.name = text_of(args, "name") } else { c.name = bloodql.connection.suggested_name(c) }
@@ -975,10 +979,17 @@ priv fn answered(mut s: Server, args: std.json.Value) -> (bloodql.Boards, str) n
     (move b, move code)
 }
 
+/// The version of a PostgreSQL server, and 0 for everything else.
+priv fn server_of(mut s: Server, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    if c.kind != .Postgres { return 0 }
+    let rows = told_ours(mut s, c, ["select current_setting('server_version_num')"], 1)?
+    if rows.len() == 0 { 0 } else { (try std.num.parse_u64(rows[0][0].clone() ?? "")).ok() ?? 0 }
+}
+
 priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
     let c = readable(s, args)?
     match text_of(args, "about") {
-        "health" => bloodql.starters.health(c)
+        "health" => bloodql.starters.health(c, server_of(mut s, c)?)
         "slow" => {
             let counted = false
             if c.kind == .Postgres {
@@ -986,7 +997,7 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
                 counted = done.rows > 0
                 bloodql.db.Engines.free(done.handle)
             }
-            let .Some(text) = bloodql.starters.slow(c.kind, counted) else { fail No { why: bloodql.powers.agent_lacks(c, .Costs) ?? "SQLite keeps no list of the queries it ran." } }
+            let .Some(text) = bloodql.starters.slow(c.kind, counted, server_of(mut s, c)?) else { fail No { why: bloodql.powers.agent_lacks(c, .Costs) ?? "SQLite keeps no list of the queries it ran." } }
             text
         }
         "sales" => {
@@ -1158,6 +1169,7 @@ priv fn costly(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let c = readable(s, args)?
     if c.kind == .Sqlite { return "SQLite is a file, so there is no server that counts." }
     let (schema, version) = ("", 0u64)
+    let server = server_of(mut s, c)?
     if c.kind == .Postgres {
         let facts = told_rows(mut s, c, bloodql.server.probe(), 1)?
         if facts.len() == 0 { fail No { why: "The server did not say what it counts." } }
@@ -1167,6 +1179,7 @@ priv fn costly(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     }
     let hours = number_of(args, "hours", 0, 24 * 7)
     let all = bloodql.server.loads(told_rows(mut s, c, bloodql.server.costliest(c.kind, schema, version, hours * 3600, bloodql.server.MOST), bloodql.server.MOST)?)
+    if all.quiet { let o = bloodql.server.quiet(); return "${o.title}. ${o.why}" }
     if all.list.len() == 0 { return "Nothing was counted yet." }
     let most = number_of(args, "rows", 10, 50)
     let out = "${bloodql.ms_text(all.all)} in all${if all.over is .Some(x) { " in ${bloodql.time_text(x)}" } else { "" }}, the costliest first.\n"
@@ -1174,14 +1187,14 @@ priv fn costly(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     for one in all.list {
         if shown >= most || out.len() > MOST_TEXT { break }
         shown += 1
-        out.push("\n$shown. ${bloodql.ms_text(one.total)} together, ${bloodql.explain.many(one.calls)} runs, ${bloodql.ms_text(one.mean())} on average, ${bloodql.ms_text(one.slowest)} at most, ${bloodql.server.rows_text(one.rows / std.f64.max(one.calls, 1.0))} each time${if one.user == "" { "" } else { ", by ${one.user}" }}\n${one.sql}\n")
+        out.push("\n$shown. ${bloodql.ms_text(one.total)} together, ${bloodql.explain.many(one.calls)} runs, ${bloodql.ms_text(one.mean())} on average, ${if one.slowest == 0.0 && one.total > 0.0 { "" } else { "${bloodql.ms_text(one.slowest)} at most, " }}${bloodql.server.rows_text(one.rows / std.f64.max(one.calls, 1.0))} each time${if one.user == "" { "" } else { ", by ${one.user}" }}\n${one.sql}\n")
         for words in bloodql.server.remarks(one, all.all) { out.push("$words\n") }
         let steps: Vec<bloodql.db.Statement> = []
-        for sql in bloodql.server.plan_steps(c.kind, if one.sample != "" { one.sample.clone() } else { one.sql.clone() }, one.id) { steps.push(bloodql.db.Statement.looks(sql)) }
-        if steps.len() == 0 { continue }
+        for sql in bloodql.server.plan_steps(c.kind, if one.sample != "" { one.sample.clone() } else { one.sql.clone() }, one.id, server) { steps.push(bloodql.db.Statement.looks(sql)) }
+        if steps.len() == 0 { let why = bloodql.server.unplanned(c.kind, if one.sample != "" { one.sample } else { one.sql }, server); if why != "" { out.push("$why\n") }; continue }
         // Some recorded statements can no longer be planned, for example when a table is gone.
         let .Some(done) = (try run(mut s, c, .Read, MOST_ROWS, steps)).ok() else { continue }
-        if bloodql.plan_of(done, c.kind) is .Some(p) { for tip in bloodql.explain.findings(c.kind, p, one.sql, c.is_convex()) { out.push("${tip.title} ${tip.why} ${tip.help}\n"); if tip.sql != "" { out.push("${tip.sql}${if c.is_convex() { "" } else { ";" }}\n") } } }
+        if bloodql.plan_of(done, c.kind) is .Some(p) { for tip in bloodql.explain.findings(c.kind, p, one.sql, c.is_convex(), server) { out.push("${tip.title} ${tip.why} ${tip.help}\n"); if tip.sql != "" { out.push("${tip.sql}${if c.is_convex() { "" } else { ";" }}\n") } } }
         bloodql.db.Engines.free(done.handle)
     }
     out
@@ -1209,7 +1222,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
     match name {
         "list_connections" => {
             let out = "["
-            for c in connections(s)? { out.push("${if out == "[" { "" } else { "," }}{\"name\":${q(c.name)},\"engine\":${q(if c.is_service() { c.engine() } else { engine_name(c.kind) })},\"label\":${q(c.label.name())},\"agents\":${q(c.agents.name())}${if c.is_convex() { ",\"speaks\":${q(bloodql.connection.SPEAKS)}" } else { "" }}}") }
+            for c in connections(s)? { out.push("${if out == "[" { "" } else { "," }}{\"name\":${q(c.name)},\"engine\":${q(c.engine())},\"label\":${q(c.label.name())},\"agents\":${q(c.agents.name())}${if c.is_convex() { ",\"speaks\":${q(bloodql.connection.SPEAKS)}" } else { "" }}}") }
             out.push("]")
             out
         }
@@ -1312,13 +1325,15 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             let c = readable(s, args)?
             let measure = text_of(args, "measure") == "yes"
             if c.is_convex() && bloodql.script.is(text_of(args, "sql")) { fail No { why: "Only SQL has a plan. _convex_logs tells how long a query in JavaScript took and what it read." } }
-            if measure && !bloodql.explain.can_measure(c.kind) { fail No { why: "${if c.is_service() { c.engine() } else { "SQLite" }} cannot measure a plan. Leave measure out." } }
+            if measure && !bloodql.explain.can_measure(c.kind) { fail No { why: "${c.engine()} cannot measure a plan. Leave measure out." } }
             let one = with_values(c, text_of(args, "sql"), args)?
-            one.sql = "${bloodql.explain.before(one.sql, c.kind, measure)}${one.sql}"
-            let done = run(mut s, c, .Read, MOST_ROWS, [move one])?
+            let server = server_of(mut s, c)?
+            if bloodql.explain.unplannable(one.sql, c.kind, server, c.access != .ReadOnly) { fail No { why: bloodql.explain.MARIA_READS_ONLY.clone() } }
+            one.sql = "${bloodql.explain.before(one.sql, c.kind, measure, server)}${one.sql}"
+            let done = run(mut s, c, bloodql.explain.mode(server, c.access != .ReadOnly), MOST_ROWS, [move one])?
             let p = bloodql.plan_of(done, c.kind)
             bloodql.db.Engines.free(done.handle)
-            match p { .Some(p) => "${if p.total is .Some(ms) { "Took ${bloodql.ms_text(ms)}" } else { "Not run, only planned" }}. Every step stands above the ones it takes rows from.\n${bloodql.plan_text(p)}${bloodql.tips_text(c.kind, p, text_of(args, "sql"))}", .None => fail No { why: "The database gave no plan that can be read." } }
+            match p { .Some(p) => "${if p.total is .Some(ms) { "Took ${bloodql.ms_text(ms)}" } else { "Not run, only planned" }}. Every step stands above the ones it takes rows from.\n${bloodql.plan_text(p)}${bloodql.tips_text(c.kind, p, text_of(args, "sql"), c.is_convex(), server)}", .None => fail No { why: "The database gave no plan that can be read." } }
         }
         "propose_change" => propose(mut s, args)?
         "list_queries" => {
@@ -1409,7 +1424,7 @@ fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, bloodql.p
             let name = text_of(info, "name")
             if name != "" { s.agent = bloodql.grid.one_line(bloodql.grid.start(if name == "claude-code" { "Claude Code" } else if name == "opencode" { "OpenCode" } else if std.text.starts_with(name, "codex") { "Codex" } else if std.text.starts_with(name, "cursor") { "Cursor" } else { name }, 60)) }
             let version = text_of(params, "protocolVersion")
-            "{\"protocolVersion\":${q(if version == "" { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodql\",\"title\":\"BloodQL\",\"version\":\"1.0.0\"},\"instructions\":\"Databases the person saved in BloodQL. Start with list_connections, then list_tables and describe_table. run_query only reads. propose_change shows the exact SQL to the person first. Boards are dashboards you can build freely, so read board_guide and look at your work with render_board. Never ask the person for a password, BloodQL does that itself.\"}"
+            "{\"protocolVersion\":${q(if version == "" { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodql\",\"title\":\"BloodQL\",\"version\":\"${bloodql.news.VERSION}\"},\"instructions\":\"Databases the person saved in BloodQL. Start with list_connections, then list_tables and describe_table. run_query only reads. propose_change shows the exact SQL to the person first. Boards are dashboards you can build freely, so read board_guide and look at your work with render_board. Never ask the person for a password, BloodQL does that itself.\"}"
         }
         "ping" => "{}"
         "tools/list" => tools_json()
@@ -1749,6 +1764,7 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
         assert !std.text.contains(std.sys.Fs.read_text("$dir/agents.log")?, "topsecret")
         assert std.text.contains(answer(mut s, "not json"), "-32700")
         assert std.text.contains(answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}"), "-32601")
+        assert std.text.contains(answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"), "\"version\":\"${bloodql.news.VERSION}\"")
         assert answer(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
         for (_, session) in s.sessions { bloodql.db.Engines.close(session) }
     } }

@@ -35,16 +35,29 @@ pub struct Object {
 @derive(Copy, Eq)
 pub struct Fill { pub empty: bool = false, pub live: bool = false }
 
-/// Who keeps a database that speaks like SQLite: a file of its own, or one of the services. DuckDB goes the same way
-/// with questions of its own.
+/// Who keeps a database that speaks like SQLite: a file of its own, or one of the services.
 @derive(Copy, Eq, Show)
-pub enum Side { Own, D1, Convex, Duck }
+pub enum Side { Own, D1, Convex }
 
 /// Everything in a database, in the order it is shown. Schemas are listed even when they are empty.
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = []
-    /// What keeps the tables behind Trino, such as `iceberg` or `hive`, when the server says so.
+    /// What keeps the tables behind Trino, such as `iceberg` or `hive`, when the server says so. MariaDB says its name and version.
     pub store: str = ""
+    /// The version of PostgreSQL as it says it itself, 90426 or 180002, or that of MariaDB. 0 before it is known, and for MySQL.
+    pub server: u64 = 0
 }
+
+/// Whether SQL for this server has to do without what came with `since`. A server that said nothing yet is a new one.
+pub fn older(server: u64, since: u64) -> bool { server > 0 && server < since }
+
+/// Whether it is a table that people fill and change. One that keeps its history in MariaDB is one as well.
+pub fn Object.is_table(o: Object) -> bool { o.kind == "table" || o.kind == "table with history" }
+
+/// Whether the server is MariaDB, which counts as newer than every MySQL. 10.11 is 10101100 here.
+pub fn maria(server: u64) -> bool { server >= 10_000_000 }
+
+/// A column that counts by itself, as PostgreSQL before 10 writes it. Its type says so there.
+pub fn serial(type_: str) -> str { match std.text.lower(type_) { "smallint" | "int2" => "smallserial", "bigint" | "int8" => "bigserial", _ => "serial" } }
 
 @derive(Eq)
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str
@@ -67,6 +80,8 @@ pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary
     pub called: str = ""
     /// Part of a unique index that is always filled, in a table without a primary key.
     pub unique: bool = false
+    /// PostgreSQL before 12 writes every digit it has. They are only shortened in a column that is read as it is.
+    pub all_digits: bool = false
 }
 
 /// Whether it is a part of what tells the rows of its table apart.
@@ -86,6 +101,9 @@ pub fn name_in(kind: bloodql.db.Kind, name: str) -> str {
 /// Words that at least one database keeps for itself, from their own lists.
 priv const RESERVED: str = " abort accessible add all alter analyse analyze and any array as asc asensitive asymmetric authorization autoincrement before between bigint binary blob both by call cascade case cast change char character check collate collation column commit concurrently condition constraint continue convert create cross cube cume_dist current_catalog current_date current_role current_schema current_time current_timestamp current_user cursor database databases day_hour day_microsecond day_minute day_second dec decimal declare default deferrable delayed delete dense_rank desc describe deterministic distinct distinctrow div do double drop dual each else elseif empty enclosed end escape escaped except exists exit explain external false fetch first_value float float4 float8 for force foreign freeze from full fulltext function generated get grant group grouping groups having high_priority hour_microsecond hour_minute hour_second if ignore ilike in index indexed infile initially inner inout insensitive insert int int1 int2 int3 int4 int8 integer intersect interval into io_after_gtids io_before_gtids is isnull iterate join json_table key keys kill lag last_value lateral lead leading leave left library like limit linear lines load localtime localtimestamp lock long longblob longtext loop low_priority master_bind master_ssl_verify_server_cert match maxvalue mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural no_write_to_binlog not nothing notnull nth_value ntile null numeric of offset on only optimize optimizer_costs option optionally or order out outer outfile over overlaps partition percent_rank placing precision primary procedure purge qualify range rank read read_write reads real recursive references regexp release rename repeat replace require resignal restrict return returning revoke right rlike row row_number rows schema schemas second_microsecond select sensitive separator session_user set show signal similar smallint some spatial specific sql sql_big_result sql_calc_found_rows sql_small_result sqlexception sqlstate sqlwarning ssl starting stored straight_join symmetric system system_user table tablesample terminated then tinyblob tinyint tinytext to trailing transaction trigger true undo union unique unlock unsigned update usage use user using utc_date utc_time utc_timestamp values varbinary varchar varcharacter variadic varying verbose virtual when where while window with write xor year_month zerofill "
 
+/// Words that only MariaDB refuses as a plain name, asked of 10.6 up to 13.1.
+priv const RESERVED_MARIADB: str = " conversion current_path delete_domain_id deny do_domain_ids ignore_domain_ids master_demote_to_replica master_demote_to_slave page_checksum parse_vcol_expr portion ref_system_id sql_after_gtids sql_before_gtids stats_auto_recalc stats_persistent stats_sample_pages vector "
+
 /// All of them in one text, for the tests that ask a server.
 pub fn reserved_words() -> str { "$RESERVED${std.text.trim(RESERVED_SQLSERVER)}$RESERVED_TRINO" }
 
@@ -99,7 +117,7 @@ priv const RESERVED_TRINO: str = " alter and as auto between by case cast constr
 pub fn easy_name(kind: bloodql.db.Kind, name: str) -> str {
     // SQL Server keeps the case of a name that is not quoted, so capital letters are as good.
     let its = kind == .SqlServer
-    let plain = name.len() > 0 && !(if its { std.text.contains(RESERVED_SQLSERVER, " ${std.text.lower(name)} ") } else { std.text.contains(if kind == .Trino { RESERVED_TRINO } else { RESERVED }, " $name ") })
+    let plain = name.len() > 0 && !(if its { std.text.contains(RESERVED_SQLSERVER, " ${std.text.lower(name)} ") } else { std.text.contains(if kind == .Trino { RESERVED_TRINO } else { RESERVED }, " $name ") || kind == .MySql && std.text.contains(RESERVED_MARIADB, " $name ") })
     for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b == '_' || its && b >= 'A' && b <= 'Z' || i > 0 && b >= '0' && b <= '9') { plain = false } }
     if plain { name.clone() } else { name_in(kind, name) }
 }
@@ -113,7 +131,6 @@ pub fn Object.path(t: Object, kind: bloodql.db.Kind) -> str {
 /// for a view, the kind, the name, the detail, the number of rows and the id.
 pub fn contents_sql(kind: bloodql.db.Kind, side: Side = .Own) -> str {
     if side == .Convex { return CONVEX_OBJECTS.clone() }
-    if side == .Duck { return DUCK_OBJECTS.clone() }
     match kind {
         .Sqlite => SQLITE_OBJECTS.clone()
         .MySql => MYSQL_OBJECTS.clone()
@@ -140,6 +157,7 @@ pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines }
             continue
         }
         if kind == "catalog" { out.store = move name; continue }
+        if kind == "server" { out.server = std.num.parse_u64(name) catch { _ => 0u64 }; if maria(out.server) { out.store = "mariadb ${out.server}" }; continue }
         let estimate: Option<u64> = match bloodql.db.cell(result, r, 6) {
             .Some(n) => .Some(std.num.parse_u64(n) catch { _ => 0u64 })
             .None => .None
@@ -169,7 +187,6 @@ pub fn inside_statement(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql
 
 priv fn inside_sql(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql.db.Statement {
     if side == .Convex { return convex_inside(o) }
-    if side == .Duck { return bloodql.db.Statement { sql: DUCK_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.schema.clone())] } }
     match kind {
         .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if side == .D1 { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
@@ -189,9 +206,13 @@ pub fn kept_statements(kind: bloodql.db.Kind, o: Object) -> Option<(str, str)> {
 }
 
 /// Another question for the script, or for what the first one cannot hold.
-pub fn script_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> { let .Some(one) = script_sql(kind, o) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
+pub fn script_statement(kind: bloodql.db.Kind, o: Object, server: u64 = 0) -> Option<bloodql.db.Statement> { let .Some(one) = script_sql(kind, o, server) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
 
-priv fn script_sql(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
+priv fn script_sql(kind: bloodql.db.Kind, o: Object, server: u64) -> Option<bloodql.db.Statement> {
+    // Before version 10 a sequence is a table with one row, and only that knows where it stands.
+    if kind == .Postgres && o.kind == "sequence" && older(server, 100_000) {
+        return .Some(bloodql.db.Statement { sql: "select 'Storage' as section, 'Last value', '', '', case when is_called then last_value::text else 'not used yet' end, null from ${o.path(kind)} union all select 'Definition', '', '', '', ' cache ' || cache_value, null from ${o.path(kind)}" })
+    }
     if kind == .MySql { return .Some(bloodql.db.Statement { sql: mysql_script(o) }) }
     if kind == .ClickHouse { return clickhouse_more(o) }
     if kind == .Trino { return trino_more(o) }
@@ -203,7 +224,9 @@ priv fn script_sql(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statem
 pub fn use_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> { let .Some(one) = use_sql(kind, o) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
 
 priv fn use_sql(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
-    if kind == .MySql && o.kind == "table" { return .Some(bloodql.db.Statement { sql: MYSQL_USE.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }) }
+    // The other half of a package.
+    if kind == .MySql && o.kind == "package" { return .Some(bloodql.db.Statement { sql: "show create package body ${o.path(.MySql)}" }) }
+    if kind == .MySql && o.is_table() { return .Some(bloodql.db.Statement { sql: MYSQL_USE.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }) }
     if kind == .SqlServer && o.kind == "table" { return .Some(sqlserver_use(o)) }
     .None
 }
@@ -223,6 +246,18 @@ priv fn add_suggestions(mut list: Vec<Fact>, more: [Fact]) {
     list = move out
 }
 
+/// A grant of MariaDB without what stands for the password in it, which is as good as the password to somebody who has time.
+priv fn no_secret(grant: str) -> str {
+    for word in [" IDENTIFIED BY PASSWORD '", " USING '"] {
+        let .Some(at) = (try std.text.find(grant, word)).ok() else { continue }
+        // It is made of letters, numbers and signs, and never has a quote.
+        let end = at + word.len()
+        while end < grant.len() && grant.byte(end) != '\'' { end += 1 }
+        return "${grant[0..at]}${if end < grant.len() { grant[end + 1..grant.len()] } else { "" }}"
+    }
+    grant.clone()
+}
+
 /// Puts the answer to that question in its place, before what is there already.
 pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
     let text = ""
@@ -230,7 +265,10 @@ pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql
     if done.columns.len() == 6 && done.columns[0].name == "section" {
         let more = facts(done.handle, done.rows)
         if more.len() > 0 && more[0].section == "Suggestions" { add_suggestions(mut list, more); return }
-        for f in list { if f.section == "Definition" { more.push(f.clone()) } }
+        // What the script could not say yet goes at its end.
+        let rest = ""
+        for i in 0..more.len() { if more[i].section == "Definition" { rest = more[i].value.clone(); more.truncate(i); break } }
+        for f in list { if f.section == "Definition" { let whole = f.clone(); if rest != "" && std.text.ends_with(whole.value, ";") { whole.value = "${whole.value[0..whole.value.len() - 1]}$rest;" }; more.push(move whole) } }
         let kept: Vec<Fact> = []
         for f in list { if f.section != "Definition" { kept.push(f.clone()) } }
         for f in more { kept.push(f.clone()) }
@@ -238,14 +276,22 @@ pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql
         return
     }
     // What a user may do comes as one row for each grant.
-    if done.columns.len() == 1 { for r in 0..done.rows { text.push("${if r > 0 { ";\n" } else { "" }}${bloodql.db.cell(done.handle, r, 0) ?? ""}") } }
+    if done.columns.len() == 1 { for r in 0..done.rows { text.push("${if r > 0 { ";\n" } else { "" }}${no_secret(bloodql.db.cell(done.handle, r, 0) ?? "")}") } }
     for i in 0..done.columns.len() {
         let name: view str = done.columns[i].name
         if text == "" && (std.text.starts_with(name, "Create ") || name == "SQL Original Statement") { text = bloodql.db.cell(done.handle, 0, i) ?? "" }
     }
     if text == "" { return }
+    let (mode, half) = (false, false)
+    for i in 0..done.columns.len() {
+        if done.columns[i].name == "sql_mode" { mode = std.text.contains(bloodql.db.cell(done.handle, 0, i) ?? "", "ORACLE") }
+        if done.columns[i].name == "Create Package Body" { half = true }
+    }
+    // MariaDB reads what was written for Oracle only in this mode.
+    if mode && !half { text = "set sql_mode = 'ORACLE';\n\n$text" }
     for i in 0..list.len() {
         if list[i].section != "Definition" { continue }
+        if half { list[i].value.push("\n\n$text;"); return }
         list[i].value = if list[i].value == "" { "$text;" } else { "$text;\n\n${list[i].value}" }
     }
 }
@@ -432,7 +478,7 @@ pub fn whole_fields_statement(kind: bloodql.db.Kind, t: Object, side: Side) -> b
 }
 
 pub fn fields_statement(kind: bloodql.db.Kind, t: Object, soon: bool = false, side: Side = .Own) -> bloodql.db.Statement {
-    let one = if side == .Duck { bloodql.db.Statement { sql: "select ${duck_field()} from duckdb_columns() c where c.database_name = current_database() and c.schema_name = coalesce(nullif(?2, ''), 'main') and c.table_name = ?1 order by c.column_index", values: [.Some(t.name.clone()), .Some(t.schema.clone())] } } else if side == .Convex { bloodql.db.Statement { sql: "$CONVEX_FIELDS and f.tbl = ?1 order by f.rowid", values: [.Some(t.name.clone())] } } else if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
+    let one = if side == .Convex { bloodql.db.Statement { sql: "$CONVEX_FIELDS and f.tbl = ?1 order by f.rowid", values: [.Some(t.name.clone())] } } else if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
     one.ours = true
     one
 }
@@ -445,7 +491,7 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
         .SqlServer => sqlserver_fields(t)
         .Trino => bloodql.db.Statement { sql: TRINO_FIELDS.clone(), values: trino_values(t) }
         _ => bloodql.db.Statement {
-            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs, coalesce(a.attnum = any(u.cols), false) from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true left join lateral (select array(select k.number from unnest(x.indkey::int2[]) with ordinality k(number, at) where k.at <= coalesce((pg_catalog.to_jsonb(x) ->> 'indnkeyatts')::int, x.indnatts)) as cols from pg_catalog.pg_index x where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and not exists (select 1 from pg_catalog.pg_index p where p.indrelid = c.oid and p.indisprimary) and not exists (select 1 from pg_catalog.pg_attribute q where q.attrelid = c.oid and q.attnum = any(x.indkey) and not q.attnotnull) order by x.indnatts, x.indexrelid limit 1) u on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
+            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case {{12 when a.attgenerated <> '' then 'g' }}when a.atthasdef or {{10 a.attidentity <> '' or }} (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs, coalesce(a.attnum = any(u.cols), false){{12 {{else}} , (select coalesce(nullif(y.typbasetype, 0), y.oid) in (700, 701, 1021, 1022, 600, 601, 602, 603, 604, 628, 718) from pg_catalog.pg_type y where y.oid = a.atttypid)}} from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[{{9.5 array_position(k.conkey, a.attnum) {{else}} (select i from generate_subscripts(k.conkey, 1) i where k.conkey[i] = a.attnum limit 1)}}] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true left join lateral (select array(select k.number from unnest(x.indkey::int2[]) with ordinality k(number, at) where k.at <= {{11 x.indnkeyatts {{else}} x.indnatts}}) as cols from pg_catalog.pg_index x where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and not exists (select 1 from pg_catalog.pg_index p where p.indrelid = c.oid and p.indisprimary) and not exists (select 1 from pg_catalog.pg_attribute q where q.attrelid = c.oid and q.attnum = any(x.indkey) and not q.attnotnull) order by x.indnatts, x.indexrelid limit 1) u on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
         }
     }
@@ -462,7 +508,6 @@ priv fn sqlite_field(of: str, named: bool = false) -> str {
 
 /// The columns of all tables of a SQLite database, with the name of the table behind each. With very many tables nothing comes.
 pub fn every_field_statement(side: Side = .D1) -> bloodql.db.Statement {
-    if side == .Duck { return bloodql.db.Statement.ours("select ${duck_field()}, c.table_name from duckdb_columns() c where c.database_name = current_database() and c.schema_name = 'main' and not c.internal and c.table_name in (select table_name from duckdb_tables()) and (select count(*) from duckdb_tables()) <= 300 order by c.table_name, c.column_index") }
     if side == .Convex { return bloodql.db.Statement.ours("$CONVEX_FIELDS and (select count(*) from _convex_tables) <= 300 order by f.rowid") }
     bloodql.db.Statement.ours("select ${sqlite_field("t.name", true)} from pragma_table_list t, pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite^_%' escape '^' and t.name not like '^_cf^_%' escape '^' and (select count(*) from sqlite_schema where type = 'table') <= 300 order by t.name, c.cid")
 }
@@ -501,7 +546,7 @@ pub fn keys_statement(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement 
         .ClickHouse => bloodql.db.Statement.of("select '', '' where 1 = 0")
         .SqlServer => sqlserver_keys(t)
         _ => bloodql.db.Statement {
-            sql: "select i.relname, a.attname from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number where n.nspname = $$1 and c.relname = $$2 and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and k.at <= x.indnkeyatts order by not x.indisprimary, i.relname, k.at"
+            sql: "select i.relname, a.attname from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number where n.nspname = $$1 and c.relname = $$2 and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and k.at <= {{11 x.indnkeyatts {{else}} x.indnatts}} order by not x.indisprimary, i.relname, k.at"
             values: move both
         }
     }
@@ -549,44 +594,11 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
             filled: bloodql.db.cell(result, r, 10) ?? ""
             pairs: pairs_of(bloodql.db.cell(result, r, 13) ?? "")
             unique: yes(bloodql.db.cell(result, r, 14))
+            all_digits: yes(bloodql.db.cell(result, r, 15))
             called: { let own = bloodql.db.cell(result, r, 12) ?? ""; if own == (bloodql.db.cell(result, r, 0) ?? "") { "" } else { move own } }
         })
     }
     out
-}
-
-// The schema `main` needs no name, as with SQLite.
-const DUCK_OBJECTS: str = r#"
-select * from (
-    select case when schema_name = 'main' then '' else schema_name end as s, case form when 't' then 'Tables' else 'Views' end as section, form, case form when 't' then 'table' else 'view' end as kind, name, '' as detail, rows, name as id
-    from (select schema_name, table_name as name, 't' as form, estimated_size as rows from duckdb_tables() where database_name = current_database() and not internal
-        union all select schema_name, view_name, 'v', null from duckdb_views() where database_name = current_database() and not internal)
-    union all
-    select '', '', '', 'schema', schema_name, '', null, '' from duckdb_schemas() where database_name = current_database() and not internal and schema_name <> 'main'
-)
-order by kind <> 'schema', s = '', s, form, lower(name)
-"#
-
-const DUCK_INSIDE: str = r#"
-with here as (select coalesce(nullif($2, ''), 'main') as schema, $1 as name)
-select section, name, kind, detail, value, note from (
-    select 1 as rank, c.column_index as pos, 'Columns' as section, c.column_name as name, lower(c.data_type) as kind, case when c.is_nullable then '' else 'required' end as detail, c.column_default as value, null as note
-        from duckdb_columns() c, here h where c.database_name = current_database() and c.schema_name = h.schema and c.table_name = h.name
-    union all
-    select 2, k.constraint_index, 'Keys and rules', '', lower(k.constraint_type), '', k.constraint_text, null
-        from duckdb_constraints() k, here h where k.database_name = current_database() and k.schema_name = h.schema and k.table_name = h.name and k.constraint_type <> 'NOT NULL'
-    union all
-    select 3, i.index_oid, 'Indexes', i.index_name, '', case when i.is_unique then 'unique' else '' end, i.sql, null
-        from duckdb_indexes() i, here h where i.database_name = current_database() and i.schema_name = h.schema and i.table_name = h.name
-    union all
-    select 7, 0, 'Definition', '', '', '', d.sql, null from (select schema_name, table_name as name, sql from duckdb_tables() where database_name = current_database()
-        union all select schema_name, view_name, sql from duckdb_views() where database_name = current_database()) d, here h where d.schema_name = h.schema and d.name = h.name
-) order by rank, pos
-"#
-
-// The same columns in the same order as `sqlite_field`, with links left out.
-priv fn duck_field() -> str {
-    "c.column_name, lower(c.data_type), c.is_nullable, exists (select 1 from duckdb_constraints() k where k.database_name = c.database_name and k.schema_name = c.schema_name and k.table_name = c.table_name and k.constraint_type = 'PRIMARY KEY' and list_contains(k.constraint_column_names, c.column_name)), null, '', '', '', null, null, case when c.column_default is not null then 'd' else '' end"
 }
 
 const SQLITE_OBJECTS: str = r#"

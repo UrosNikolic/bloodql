@@ -32,6 +32,8 @@ pub struct Asker {
     works: bool = false
     found: Vec<(str, str)> = []
     listing: str = ""
+    routes: bloodql.asking.OpenAiRoutes = bloodql.asking.OpenAiRoutes {}
+    routes_loaded: bool = false
     /// What was hidden when the session with the database was opened.
     veil: str = ""
     /// How wide a person made it.
@@ -101,6 +103,20 @@ fn asker_id(s: State) -> str { match s.current { .Some(c) => if c.id == "" { "?$
 priv fn keeps_talks(s: State) -> bool { s.asker.of != "" && !std.text.starts_with(s.asker.of, "?") }
 
 fn asker_folder(s: State) -> str { "${s.folder}/assistant/${s.asker.of}" }
+
+fn asker_routes_file(s: State) -> str { "${s.folder}/openai-chat.json" }
+
+/// Load the cache on the first OpenAI question, away from startup and from other providers.
+fn asker_next_model(mut s: State) -> bloodql.asking.Model needs { std.sys.Fs } {
+    let m = asks_model(s)
+    if m.maker != .OpenAi { return m }
+    if !s.asker.routes_loaded {
+        let saved = std.sys.Fs.read_text(asker_routes_file(s)) catch { _ => "" }
+        s.asker.routes = std.json.decode<bloodql.asking.OpenAiRoutes>(saved) catch { _ => bloodql.asking.OpenAiRoutes {} }
+        s.asker.routes_loaded = true
+    }
+    s.asker.routes.pick(m)
+}
 
 /// Follows the open connection. Its last conversation is not opened again by itself.
 fn asker_follow(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
@@ -205,11 +221,16 @@ fn asker_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs 
 
 /// Sends everything so far to the model.
 priv fn asker_think(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
-    let m = asks_model(s)
+    let m = asker_next_model(mut s)
     if s.asker.talk.system == "" {
-        let engine = kind_of(s).name()
+        let engine = engine_word(s)
         s.asker.talk.system = bloodql.asking.system(engine, "", if on_convex(s) { bloodql.connection.SPEAKS.clone() } else { "" }, asker_sees(s))
     }
+    asker_send(mut s, m)
+}
+
+/// Both attempts appear in Sent, but the question and the results of tools are added only once.
+priv fn asker_send(mut s: State, m: bloodql.asking.Model) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let upto = s.asker.talk.turns.len()
     let text = bloodql.asking.body(s.asker.talk, m, upto)
     s.asker.talk.sent.push(bloodql.asking.Sent { at: std.sys.Clock.wall().ns, upto, bytes: text.len() })
@@ -232,15 +253,29 @@ fn mind_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines,
     asker_changed(mut s)
     bloodql.db.Engines.close(done.session)
     s.asker.mind = 0
-    let m = asks_model(s)
     let whole = h.over || h.stop != ""
     let last = s.asker.talk.sent.len()
-    if last > 0 { s.asker.talk.sent[last - 1].took = h.took; s.asker.talk.sent[last - 1].gave = h.gave }
-    if done.status != .Ok { s.asker.problem = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint) } else if h.wrong != "" { s.asker.problem = h.wrong.clone() } else if !whole { s.asker.problem = "The answer broke off." }
+    if last == 0 || last != s.asker.talk.to.len() { s.asker.problem = "The request was lost. Start a new conversation."; return }
+    let m = s.asker.talk.to[last - 1].clone()
+    s.asker.talk.sent[last - 1].took = h.took
+    s.asker.talk.sent[last - 1].gave = h.gave
+    if done.status != .Ok {
+        if h.fallback(m, done.failure.code, done.failure.message) is .Some(next) {
+            // Settings or visibility may have changed while the request was in flight.
+            if next == asks_model(s) && s.asker.talk.sees == asker_sight(s) {
+                asker_send(mut s, next)
+                return
+            }
+        }
+        s.asker.problem = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint)
+    } else if h.wrong != "" { s.asker.problem = h.wrong.clone() } else if !whole { s.asker.problem = "The answer broke off." }
     let t = h.turn(whole && s.asker.problem == "")
     if s.asker.problem != "" { t.stop = "broken" }
     // A server that found nothing to say has still answered.
     if t.bits.len() == 0 && s.asker.problem == "" && bloodql.asking.stop_text(t.stop, t.model) == "" { s.asker.problem = "The model sent an empty answer." }
+    if s.asker.problem == "" && s.asker.routes.remember(m, t) {
+        let _ = bloodql.store.write_private(asker_routes_file(s), std.json.encode(s.asker.routes), true)
+    }
     if t.bits.len() > 0 || (s.asker.problem == "" && t.stop != "") { s.asker.talk.turns.push(t.clone()) }
     if t.waits() { asker_calls(mut s) } else { asker_keep(mut s) }
 }
@@ -332,15 +367,16 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
             let seen: Vec<bloodql.catalog.Object> = []
             if kind == .Trino && what != "unused" && bloodql.space.tells_sizes(s.has.store) { for o in s.has.objects { if !bloodql.asking.hides_table(hidden, o.schema, o.name) { seen.push(o.clone()) } } }
             let .Some(sql) = (if kind == .Trino { bloodql.space.trino_largest(seen) } else { measure_sql(kind, what == "unused") }) else {
-                call_done(mut s, i, if what == "unused" { "${kind.name()} does not count this." } else { size_guess(s, hidden) }, false)
+                call_done(mut s, i, if what == "unused" { "${engine_word(s)} does not count this." } else { size_guess(s, hidden) }, false)
                 return true
             }
-            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of(sql)] })
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.ours(sql)] })
         }
         "explain_query" => {
             let sql = bloodql.asking.arg(call.args, "sql")
             if !can_check(kind, sql) { call_done(mut s, i, "The database has no plan for this kind of statement.", true); return true }
-            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(sql, kind, false)}$sql")] })
+            if bloodql.explain.unplannable(sql, kind, s.has.server, changes_here(s)) { call_done(mut s, i, bloodql.explain.MARIA_READS_ONLY, true); return true }
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(sql, kind, false, s.has.server)}$sql")] })
         }
         "show_query" => {
             let sql = bloodql.asking.arg(call.args, "sql")
@@ -348,7 +384,8 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
             if all.len() == 0 { call_done(mut s, i, "There is no statement in it.", true); return true }
             if all.len() > 1 || !can_check(kind, sql) || s.session == 0 || s.problem != "" { call_done(mut s, i, UNSURE, false); return true }
             let one = sql[all[0].from..all[0].to].clone()
-            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(one, kind, false)}$one")] })
+            if bloodql.explain.unplannable(one, kind, s.has.server, changes_here(s)) { call_done(mut s, i, UNSURE, false); return true }
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(one, kind, false, s.has.server)}$one")] })
         }
         "show_board" => {
             let code = bloodql.asking.arg(call.args, "code")
@@ -364,7 +401,7 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
                 if one.place != "" { continue }
                 let ready = statement_of(one, kind)
                 if !can_check(kind, ready.sql) { call_done(mut s, i, "A board only reads. This does not: ${ready.sql}", true); return true }
-                ready.sql = "${bloodql.explain.before(ready.sql, kind, false)}${ready.sql}"
+                ready.sql = "${bloodql.explain.before(ready.sql, kind, false, s.has.server)}${ready.sql}"
                 e.list.push(move ready)
             }
             if e.list.len() == 0 { call_done(mut s, i, SHOWN, false); return true }
@@ -388,8 +425,8 @@ fn measure_sql(kind: bloodql.db.Kind, unused: bool) -> Option<str> {
     match (kind, unused) {
         (.Postgres, false) => .Some("select n.nspname || '.' || c.relname as \"table\", pg_size_pretty(pg_total_relation_size(c.oid)) as size, greatest(c.reltuples, 0)::bigint as about_rows from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_t%' order by pg_total_relation_size(c.oid) desc limit 25")
         (.Postgres, true) => .Some("(select 'index ' || s.indexrelname || ' on ' || s.schemaname || '.' || s.relname as unused, pg_size_pretty(pg_relation_size(s.indexrelid)) as size from pg_stat_user_indexes s join pg_index i on i.indexrelid = s.indexrelid where s.idx_scan = 0 and not i.indisunique order by pg_relation_size(s.indexrelid) desc limit 25) union all (select 'table ' || schemaname || '.' || relname, pg_size_pretty(pg_total_relation_size(relid)) from pg_stat_user_tables where seq_scan + coalesce(idx_scan, 0) = 0 order by pg_total_relation_size(relid) desc limit 25)")
-        (.MySql, false) => .Some("select table_name, if(data_length + index_length < 1048576, concat(round((data_length + index_length) / 1024), ' kB'), concat(round((data_length + index_length) / 1048576, 1), ' MB')) as size, table_rows as about_rows from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by data_length + index_length desc limit 25")
-        (.MySql, true) => .Some("select concat('index ', index_name, ' on ', object_name) as unused from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by object_name, index_name limit 40")
+        (.MySql, false) => .Some("select table_name, if(data_length + index_length < 1048576, concat(round((data_length + index_length) / 1024), ' kB'), concat(round((data_length + index_length) / 1048576, 1), ' MB')) as size, table_rows as about_rows from information_schema.tables where table_schema = database() and table_type in ('BASE TABLE', 'SYSTEM VERSIONED') order by data_length + index_length desc limit 25")
+        (.MySql, true) => .Some("{{maria select distinct concat('index ', i.index_name, ' on ', i.table_name) as unused from information_schema.statistics i left join performance_schema.table_io_waits_summary_by_index_usage p on @@performance_schema and p.object_schema = i.table_schema and p.object_name = i.table_name and p.index_name = i.index_name left join information_schema.index_statistics u on u.table_schema = i.table_schema and u.table_name = i.table_name and u.index_name = i.index_name where (@@performance_schema or @@userstat) and i.table_schema = database() and i.index_name <> 'PRIMARY' and coalesce(p.count_star, if(@@performance_schema, 0, u.rows_read), 0) = 0 union all select 'This server does not count how often an index is used' from dual where not @@performance_schema and not @@userstat order by 1 limit 40 {{else}} select concat('index ', index_name, ' on ', object_name) as unused from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by object_name, index_name limit 40}}")
         (.ClickHouse, false) => .Some("select table, formatReadableSize(sum(bytes_on_disk)) as size, sum(rows) as about_rows from system.parts where active and database = currentDatabase() group by table order by sum(bytes_on_disk) desc limit 25")
         (.SqlServer, false) => .Some("select top (25) concat(schema_name(t.schema_id), '.', t.name) as [table], concat(convert(decimal(18, 1), sum(a.used_pages) / 128.0), ' MB') as size, max(p.rows) as about_rows from sys.tables t join sys.partitions p on p.object_id = t.object_id join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end where t.is_ms_shipped = 0 group by t.schema_id, t.name order by sum(a.used_pages) desc")
         (.SqlServer, true) => .Some("select top (25) concat('index ', i.name, ' on ', schema_name(t.schema_id), '.', t.name) as unused, concat(convert(decimal(18, 1), sum(a.used_pages) / 128.0), ' MB') as size from sys.tables t join sys.indexes i on i.object_id = t.object_id join sys.partitions p on p.object_id = i.object_id and p.index_id = i.index_id join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end left join sys.dm_db_index_usage_stats u on u.database_id = db_id() and u.object_id = i.object_id and u.index_id = i.index_id where t.is_ms_shipped = 0 and i.type = 2 and i.is_unique = 0 and i.is_disabled = 0 and isnull(u.user_seeks + u.user_scans + u.user_lookups, 0) = 0 group by i.name, t.schema_id, t.name order by sum(a.used_pages) desc")
@@ -440,7 +477,8 @@ priv fn errand_go(mut s: State, move e: Errand) -> bool needs { bloodql.db.Engin
     e.ticket = s.asker.tickets
     let one = e.list[e.at].clone()
     let most = if e.name == "read_rows" { MOST_READ } else { 5000u64 }
-    let sent = bloodql.db.run(session, e.ticket, .Read, most, [move one])
+    let how = if e.name == "explain_query" || e.name == "show_query" { bloodql.explain.mode(s.has.server, changes_here(s)) } else { bloodql.db.Mode.Read }
+    let sent = bloodql.db.run(session, e.ticket, how, most, [move one])
     if !sent { let call = e.call; call_done(mut s, call, "The database cannot be reached.", true); return true }
     s.asker.errand = .Some(move e)
     false
@@ -508,7 +546,7 @@ fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
             e.got.push("\n")
         }
         "explain_query" => {
-            e.got = match plan_of(done, kind) { .Some(p) => bloodql.asking.without_values("${plan_text(p)}${tips_text(kind, p, sql, on_convex(s))}", sql, s.map.whole), .None => rows_plain(done) }
+            e.got = match plan_of(done, kind) { .Some(p) => bloodql.asking.without_values("${plan_text(p)}${tips_text(kind, p, sql, on_convex(s), s.has.server)}", sql, s.map.whole), .None => rows_plain(done) }
         }
         "read_rows" => {
             e.got = rows_plain(done)

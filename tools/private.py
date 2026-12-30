@@ -296,20 +296,23 @@ def trust(home):
     asks("select pg_reload_conf();")
     proxies.serve(56515, lambda s: proxies.pump(s, proxies.reach("127.0.0.1", 56414)), "::1")
     threading.Thread(target=swaps, daemon=True).start()
+    # The settings of a system whose own OpenSSL has a module that ours does not, so every test here runs beside them.
+    with open(f"{home}/openssl.cnf", "w") as f:
+        f.write("openssl_conf = all\n[all]\nproviders = modules\n[modules]\nelsewhere = there\n[there]\nactivate = 1\nmodule = /usr/lib64/ossl-modules/elsewhere.so\n")
     try:
-        ran = with_keyring(home, "app/trust_tests.blood")
+        ran = with_keyring(home, "app/trust_tests.blood", OPENSSL_CONF=f"{home}/openssl.cnf")
     finally:
         over.set()
-        for server in ("pg14", "my84", "ch24", "ms22", "ms25s"):
+        for server in ("pg14", "my84", "ma106", "ma131", "ch24", "ms22", "ms25s"):
             lab.use_certificate(server, "good")
         asks("alter system reset ssl_min_protocol_version;\nalter system reset ssl_max_protocol_version;\ndrop role if exists md5_test;\nselect pg_reload_conf();")
     sys.exit(ran.returncode)
 
 
-def with_keyring(home, tests):
+def with_keyring(home, tests, **more):
     env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
            "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
-           "BLOODQL_LAB_TOOLS": os.path.join(ROOT, "tools"), "BLOODQL_LAB_CERTIFICATES": os.path.join(ROOT, "build", "lab", "certificates")}
+           "BLOODQL_LAB_TOOLS": os.path.join(ROOT, "tools"), "BLOODQL_LAB_CERTIFICATES": os.path.join(ROOT, "build", "lab", "certificates"), **more}
     for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
         env.pop(name, None)
     script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "

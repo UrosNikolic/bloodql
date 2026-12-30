@@ -45,5 +45,5 @@ Nix brings them, so BloodQL does not update itself there.
 
 - If Nix says that `nix-command` or `flakes` is disabled, add `nix.settings.experimental-features = [ "nix-command" "flakes" ];` to your configuration. For a single command, `nix --extra-experimental-features "nix-command flakes" run github:UrosNikolic/bloodql` does it.
 - Saved passwords need a keyring. GNOME and KDE bring one. On anything else, add `services.gnome.gnome-keyring.enable = true;`.
-- Backups use the tools of each database. Add `pkgs.postgresql` for PostgreSQL or `pkgs.mariadb.client` for MySQL.
+- Backups use the tools of each database. Add `pkgs.postgresql` for PostgreSQL, `pkgs.mariadb.client` for MariaDB or `pkgs.mysql84` for MySQL.
 - This is for NixOS. On another Linux with Nix, take [the install line or a package](../README.md), since programs from Nix do not find the graphics driver there.

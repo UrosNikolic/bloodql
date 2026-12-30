@@ -641,7 +641,7 @@ def talking(display, mouse, system, env):
         time.sleep(0.7)
         return model.got[before:]
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
@@ -661,7 +661,7 @@ def talking(display, mouse, system, env):
     os.chmod(f"{home}/bin/secret-tool", 0o755)
     display.env.update(PATH=f"{home}/bin:{display.env['PATH']}", PGPASSWORD=lab.PASSWORD)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
 
     def settings(maker):
         with open(f"{home}/settings.toml", "w") as f:
@@ -2051,7 +2051,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "The buttons stay in their place while a test says how it went", nowhere.area(440, 620, 1000, 665) == still.area(440, 620, 1000, 665))
         click(873, 377)
         click(720, 459)
-        write("socks5://ana@127.0.0.1:56512")
+        write("socks5://ana@127.0.0.1:56542")
         closed = test("network-no-password")
         click(720, 532)
         write(proxies.PASSWORD)
@@ -2076,7 +2076,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "It opens through the proxy with what was typed", here >= 1, here)
         with open(file) as f:
             text = f.read()
-        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56512"' in text and 'server_name = "localhost"' in text, text)
+        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56542"' in text and 'server_name = "localhost"' in text, text)
         confirm("NET-08", "The app is still running", run.alive())
 
 
@@ -5723,7 +5723,7 @@ def backing(display, mouse, system, env):
         key("Return")
         time.sleep(0.6)
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
@@ -5749,7 +5749,7 @@ def backing(display, mouse, system, env):
             return str(e)
 
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
         f.write(f'[[connection]]\nid = "b"\nname = "shop file"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{shop}"\n')
         f.write(f'[[connection]]\nid = "c"\nname = "closed file"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{shop}"\n')
     display.env["PGPASSWORD"] = lab.PASSWORD
@@ -8258,7 +8258,7 @@ def slow_filter(display, mouse, system, env):
 class Hands:
     """Works in the window by the names of what is on screen, with a lab server behind it."""
 
-    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "sqlserver": ("ms25", 56625, "sa")}
+    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "mariadb": ("ma131", 56331, "root"), "sqlserver": ("ms25", 56625, "sa")}
 
     def __init__(self, display, mouse, base):
         sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8284,6 +8284,8 @@ class Hands:
     def start(self, engine, port=None):
         """An empty database of our own, and a connection to it."""
         self.engine, (self.server, home, self.user) = engine, self.SERVERS[engine]
+        if engine == "mariadb":
+            self.engine = engine = "mysql"
         if engine == "mysql":
             self.sql(f"drop database if exists {self.base}; create database {self.base}")
         elif engine == "sqlserver":
@@ -10104,6 +10106,23 @@ def ends_of_a_field(display, mouse, system, env):
         h.close()
 
 
+def short_layout(display, mouse, system, env):
+    """Typing where the length of the keyboard layout leaves out the NUL that ends it."""
+    short = os.path.join(display.folder, "short_layout.so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", short, os.path.join(ROOT, "tools", "short_layout.c"), "-ldl", "-lwayland-client"], check=True)
+    with Run(display, "--empty", env={**display.env, "LD_PRELOAD": short}) as run:
+        time.sleep(1.2)
+        mouse.click(180, 118)
+        time.sleep(0.4)
+        before = b"".join(display.picture().area(60, 100, 330, 135))
+        subprocess.run(["wtype", "-s", "150", "hello"], env=display.env, check=True)
+        time.sleep(0.5)
+        after = b"".join(display.picture().area(60, 100, 330, 135))
+        # The caret that comes and goes is far smaller than five letters.
+        changed = sum(before[i:i + 3] != after[i:i + 3] for i in range(0, len(before), 3))
+        confirm("KEYS-11", "Typing works when the layout comes without its ending", run.alive() and changed > 100, changed)
+
+
 def slow_disk(display, mouse, system, env):
     """A disk where every flush takes most of a second. The window goes on as if nothing was."""
     h = Hands(display, mouse, "window_disk_test")
@@ -10182,6 +10201,144 @@ def pressed_once(display, mouse, system, env):
                     os.remove(os.path.join(h.home, file))
         confirm("KEYS-09", "One press of Ctrl Shift N opens one window while the app is busy", seen == [2] * 4, seen)
     finally:
+        h.close()
+
+
+def past_of_a_table(display, mouse, system, env):
+    """The history of a MariaDB table, from the menu of the table to its rows."""
+    h = Hands(display, mouse, "window_past")
+    h.start("mariadb")
+    try:
+        h.sql(f"create table {h.at('prices')} (id int primary key, price int) with system versioning; insert into {h.at('prices')} values (1, 111); update {h.at('prices')} set price = 222; update {h.at('prices')} set price = 333")
+        h.sql(f"create table {h.at('named')} (id int primary key, price int, valid_from timestamp(6) generated always as row start invisible, valid_to timestamp(6) generated always as row end invisible, period for system_time (valid_from, valid_to)) with system versioning; insert into {h.at('named')} (id, price) values (1, 444); update {h.at('named')} set price = 555")
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.until(lambda: any(n["name"].startswith("prices, ") for n in h.tree()))
+            spot = next(n["box"] for n in h.tree() if n["name"].startswith("prices, "))
+            mouse.click(int(spot[0] + 60), int(spot[1] + spot[3] / 2), 0x111)
+            time.sleep(0.5)
+            h.press("See its history")
+            came = h.until(lambda: all(v in [n["name"] for n in h.tree()] for v in ("111", "222", "333")))
+            confirm("MARIA-17", "See its history shows every version of the rows by itself", came and run.alive(), h.words()[-600:])
+            h.press("Data")
+            stays = h.until(lambda: any(n["name"].startswith("Filter") for n in h.tree()) and "Keys and rules" not in h.words(), 3)
+            confirm("MARIA-17", "What was open before stays as it was", stays, h.words()[-600:])
+            spot = next(n["box"] for n in h.tree() if n["name"].startswith("named, "))
+            mouse.click(int(spot[0] + 60), int(spot[1] + spot[3] / 2), 0x111)
+            time.sleep(0.5)
+            h.press("See its history")
+            came = h.until(lambda: all(v in [n["name"] for n in h.tree()] for v in ("444", "555", "valid_from", "valid_to")), 4)
+            confirm("MARIA-17", "Columns with the times that have names of their own are found", came, h.words()[-600:])
+    finally:
+        h.end()
+        h.close()
+
+
+def lists_in_front(display, mouse, system, env):
+    """What a window lets choose from opens in front of it. Clicked with the mouse, since a list behind it can still be reached by keys."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "front.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+
+    def click(name):
+        found = next((n for n in h.tree() if n["name"] == name and n["role"] != "label"), None)
+        if found is None:
+            return False
+        x, y, w, tall = found["box"]
+        mouse.click(int(x + w / 2), int(y + tall / 2))
+        time.sleep(0.6)
+        return True
+
+    try:
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("notes")
+            h.press("Hands, Local")
+            h.sees("Edit Hands")
+            h.press("Edit Hands")
+            h.sees("Test connection")
+            opened = click("Colour, None")
+            h.look("front-colours")
+            chosen = click("Green")
+            confirm("CONN-37", "A colour is clicked in the list of the form", opened and chosen and "Colour, Green" in h.words(), h.words()[-400:])
+            click("Colour, Green")
+            subprocess.run(["wtype", "-s", "100", "-k", "Escape"], env=display.env, check=True)
+            time.sleep(0.4)
+            confirm("CONN-37", "Escape closes the list and leaves the form", "Orange" not in h.words() and "Test connection" in h.words(), h.words()[-400:])
+            click("Save")
+            time.sleep(0.6)
+            with open(os.path.join(h.home, "connections.toml")) as f:
+                kept = f.read()
+            confirm("CONN-37", "Save keeps the colour", 'color = "green"' in kept and run.alive(), kept)
+    finally:
+        h.close()
+
+
+def growing(display, mouse, system, env):
+    """A double click on the empty part of the top bar expands the window, and another brings back the size it had."""
+    import floating
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "grow.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    desk = floating.Floating(display)
+
+    def twice(x, y):
+        left, top, _, _ = desk.size()[0]
+        for _ in range(2):
+            mouse.click(left + x, top + y)
+        time.sleep(0.9)
+
+    def size():
+        return desk.size()[0][2:]
+
+    try:
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client", "WAYLAND_DISPLAY": "wayland-floating"}) as run:
+            h.sees("Hands", 10)
+            desk.lift()
+            before = size()
+            left, top, _, _ = desk.size()[0]
+            mouse.click(left + 640, top + 18)
+            time.sleep(0.8)
+            confirm("WINDOW-13", "One click on the top bar leaves the window alone", size() == before and not desk.asked, (before, size(), desk.asked))
+            twice(640, 18)
+            h.look("window-expanded")
+            large = size()
+            confirm("WINDOW-13", "A double click expands the window", large == tuple(display.size) and desk.asked == ["expand"], (large, desk.asked))
+            twice(640, 18)
+            h.look("window-restored")
+            confirm("WINDOW-13", "Another brings back the size it had", size() == before and desk.asked == ["expand", "restore"], (before, size(), desk.asked))
+            twice(450, 300)
+            confirm("WINDOW-13", "Two clicks below the top bar do nothing to the window", size() == before and len(desk.asked) == 2 and run.alive(), (size(), desk.asked))
+        # X11 keeps the state on the window itself, where the desktop writes it down once it did what it was asked.
+        env = {k: v for k, v in display.env.items() if k != "WAYLAND_DISPLAY"}
+        env["DISPLAY"] = display.x_display()
+
+        def state():
+            tree = subprocess.run(["swaymsg", "-t", "get_tree", "-r"], env=display.env, capture_output=True, text=True).stdout
+            window = re.search(r'"window": (\d+)', tree)[1]
+            said = subprocess.run(["xprop", "-id", window, "_NET_WM_STATE"], env=env, capture_output=True, text=True, check=True).stdout
+            return "MAXIMIZED_HORZ" in said and "MAXIMIZED_VERT" in said
+
+        with Run(display, "--empty", env=env) as run:
+            time.sleep(2)
+            desk.lift()
+            went = [state()]
+            for _ in range(2):
+                twice(640, 18)
+                went.append(state())
+            confirm("WINDOW-13", "On X11 a double click expands the window, and another restores it", went == [False, True, False] and run.alive(), went)
+    finally:
+        desk.close()
         h.close()
 
 
@@ -13361,6 +13518,7 @@ def main():
         (None, file_cut),
         (None, file_huge),
         (None, long_script),
+        (None, short_layout),
         (None, slow_disk),
         (None, pressed_once),
         (None, page_is_kept),
@@ -13379,7 +13537,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),
@@ -13400,6 +13558,7 @@ def main():
         (None, formatting, False, ("sqlserver",)),
         (None, footer_fits),
         (None, filter_servers),
+        (None, past_of_a_table),
         (None, filter_files),
         (None, writing_from_the_editor),
         (None, refusing),

@@ -1,0 +1,95 @@
+/// PostgreSQL 9.4 to 13, each on a server of its own.
+namespace bloodql
+
+/// Every one of the lab, with the first and the last of those that were always there.
+const EVERY_POSTGRES: [str; 9] = ["56504", "56505", "56506", "56510", "56511", "56512", "56513", "56414", "56419"]
+
+priv fn answer(port: str, sql: str) -> str needs { bloodql.db.Engines } {
+    let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+    defer bloodql.db.Engines.close(s)
+    assert bloodql.db.run(s, 1, .Read, 10, [bloodql.db.Statement.ours(sql)])
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.message != "" { r.failure.message.clone() } else { bloodql.db.cell(r.handle, 0, 0) ?? "null" }
+}
+
+@tag("lab")
+test "PG-08 our own questions are asked in the words of the server's version" {
+    provide { bloodql.db.Engines } {
+        for port in EVERY_POSTGRES {
+            let here = lab_server(port)
+            let (ten, twelve, both) = (here >= 100_000, here >= 120_000, here >= 90_500)
+            assert "$port ${answer(port, "select {{10 'new' {{else}} 'old'}}")}" == "$port ${if ten { "new" } else { "old" }}"
+            assert "$port ${answer(port, "select 'a'{{9.5  || 'b'}}")}" == "$port ${if both { "ab" } else { "a" }}"
+            assert "$port ${answer(port, "select {{10 {{12 'c' {{else}} 'b'}} {{else}} 'a'}}")}" == "$port ${if twelve { "c" } else if ten { "b" } else { "a" }}"
+            // What somebody wrote or called something stays as it is.
+            assert "$port ${answer(port, "select '{{10 a}}' || \"{{12 b}}\" from (select 'c'::text as \"{{12 b}}\") x")}" == "$port {{10 a}}c"
+        }
+    }
+}
+
+@tag("lab")
+test "PG-09 decimals are short and exact, and can be changed and deleted, on every version" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        for port in EVERY_POSTGRES {
+            let home = lab(port, .Postgres, "postgres", "postgres").target()
+            let c = lab(port, .Postgres, "decimals_test", "postgres")
+            make(0, home, ["drop database if exists decimals_test{{13  with (force)}}", "create database decimals_test"])
+            make(0, c.target(), [
+                "create domain heat as real"
+                "create table spots (id int primary key, r real, d double precision, l real[], p point, h heat, t text)"
+                "insert into spots values (1, 0.1, 0.1, '{0.1,1e-7}', '(0.1,0.3)', 36.6, 'a'), (2, 16777216, 1e300, '{NaN}', '(1,2)', '-0', 'b'), (3, 3.1415927, 0.30000000000000004, null, '(1e-9,2)', 1.1, null)"
+            ])
+            let s = State { folder: "" }
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            open_named(mut s, "spots")
+            let seen = ""
+            for row in 0..3 { for i in 0..7 { seen.push("${bloodql.db.cell(s.grid.handle, row, i) ?? "null"} ") } }
+            let large = if lab_server(port) < 120_000 { "16777216" } else { "1.6777216e+07" }
+            assert "$port $seen" == "$port 1 0.1 0.1 {0.1,1e-07} (0.1,0.3) 36.6 a 2 $large 1e+300 {NaN} (1,2) -0 b 3 3.1415927 0.30000000000000004 null (1e-09,2) 1.1 null "
+            // Every column of one row at once, so each old value is looked for.
+            s.selected = 0
+            for (i, value) in [(1u64, "0.2"), (2, "0.7"), (3, "{0.2}"), (4, "(0.7,0.1)"), (5, "37.7"), (6, "c")] { s.column = i; put(mut s, .Some(value.clone())) }
+            s.selected = 2
+            remove_row(mut s)
+            save(mut s)
+            for _i in 0..4000 { if s.wants_save == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+            assert "$port ${s.save_problem}" == "$port "
+            all_here(mut s)
+            assert s.edits.len() == 0 && s.grid.rows == 2
+            let now = ""
+            for row in 0..2 { if bloodql.db.cell(s.grid.handle, row, 0) == .Some("1") { for i in 1..7 { now.push("${bloodql.db.cell(s.grid.handle, row, i) ?? "null"} ") } } }
+            assert "$port $now" == "$port 0.2 0.7 {0.2} (0.7,0.1) 37.7 c "
+            leave(mut s)
+            make(0, home, ["drop database decimals_test{{13  with (force)}}"])
+        }
+    }
+}
+
+@tag("lab")
+test "PG-10 a sequence says where it stands, also where only its own table knows" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        for port in EVERY_POSTGRES {
+            let home = lab(port, .Postgres, "postgres", "postgres").target()
+            let c = lab(port, .Postgres, "counting_test", "postgres")
+            make(0, home, ["drop database if exists counting_test{{13  with (force)}}", "create database counting_test"])
+            make(0, c.target(), ["create sequence \"Odd one\" increment 5 start 100 cache 20", "create sequence fresh"])
+            // Asked for in one session, twenty are kept ready, so the server says the last of those.
+            make(0, c.target(), ["select nextval('\"Odd one\"')"])
+            let s = State { folder: "" }
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            for (name, last, ends) in [("Odd one", "195", " cache 20;"), ("fresh", "not used yet", " cache 1;")] {
+                for i in 0..s.has.objects.len() { if s.has.objects[i].name == name { open_table(mut s, i); break } }
+                for _i in 0..1000 { collect(mut s); if s.wants_inside == 0 && s.facts.len() > 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+                let (said, script) = ("", "")
+                for f in s.facts { if f.name == "Last value" { said = f.value.clone() }; if f.section == "Definition" { script = f.value.clone() } }
+                assert "$port $name $said" == "$port $name $last"
+                assert "$port ${std.text.ends_with(script, ends)}" == "$port true"
+            }
+            leave(mut s)
+            make(0, home, ["drop database counting_test{{13  with (force)}}"])
+        }
+    }
+}

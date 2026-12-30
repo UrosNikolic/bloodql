@@ -4,6 +4,7 @@
 #include "begin.h"
 #include "engine.h"
 #include "papers.h"
+#include "since.h"
 #include "tunnel.h"
 
 #include <libpq-fe.h>
@@ -44,7 +45,10 @@ static void notice(void *arg, const PGresult *res) {
     char *all = malloc(n);
     if (!all) abort();
     snprintf(all, n, "%s%s%s%s%s", text, more ? "\n" : "", more ? more : "", hint ? "\n" : "", hint ? hint : "");
-    session_note(arg, !level ? 'i' : !strcmp(level, "WARNING") ? 'w' : !strncmp(level, "DEBUG", 5) ? 'd' : 'i', all);
+    // Before 9.6 a server only sends the word in its own language. The code of a warning begins with 01 in every one.
+    const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE), *word = level ? level : PQresultErrorField(res, PG_DIAG_SEVERITY);
+    bool warning = level ? !strcmp(level, "WARNING") : code && !strncmp(code, "01", 2);
+    session_note(arg, warning ? 'w' : word && !strncmp(word, "DEBUG", 5) ? 'd' : 'i', all);
     free(all);
 }
 
@@ -143,7 +147,9 @@ static bool pg_open(Session *s, Result *r) {
         PQsetNoticeReceiver(c, notice, s);
         // Dates and decimals must come back the same way whatever the server's own settings are.
         // The connection can already be gone again after this.
-        PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));
+        // One digit more gives the very same number since version 12. Before that it takes all three.
+#define SAME_WORDS "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET bytea_output = 'hex'; SET extra_float_digits = "
+        PQclear(PQexec(c, PQserverVersion(c) < 120000 ? SAME_WORDS "3" : SAME_WORDS "1"));
     }
     if (!c || PQstatus(c) != CONNECTION_OK) {
         const char *said = c ? PQerrorMessage(c) : "Out of memory.";
@@ -280,8 +286,30 @@ static bool simple(Session *s, Result *r, const char *sql) {
     return ok;
 }
 
-// Runs one statement and keeps its rows up to `max_rows`.
+static bool ask(Session *s, Request *q, const Statement *st, Result *r);
+
+// Runs one statement and keeps its rows up to `max_rows`. A question of the app is asked in the words this server knows.
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
+    int version = PQserverVersion(s->conn);
+    // What looks at the statements of others can have one of them inside, but never at its beginning.
+    bool ours = q->flags & BQL_OURS || (q->flags & BQL_LOOKS && !strncmp(st->sql, "{{", 2));
+    char *own = ours ? words_for(st->sql, version) : NULL;
+    if (!own) return ask(s, q, st, r);
+    bool ok = version >= PG_OLDEST;
+    if (ok) {
+        Statement said = *st;
+        said.sql = own;
+        ok = ask(s, q, &said, r);
+    } else {
+        char why[160];
+        snprintf(why, sizeof why, "This server is PostgreSQL %d.%d. BloodQL shows what is inside from 9.4 on. Queries still run.", version / 10000, version / 100 % 100);
+        result_fail(r, BQL_ERROR, why);
+    }
+    free(own);
+    return ok;
+}
+
+static bool ask(Session *s, Request *q, const Statement *st, Result *r) {
     PGconn *c = s->conn;
     const char *plain = PQparameterStatus(c, "standard_conforming_strings");
     const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p', plain && !strcmp(plain, "off"), false, s->agent) : NULL;
@@ -296,7 +324,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
         return false;
     }
     PQsetChunkedRowsMode(c, 500);
-    bool ok = true, described = false, stopped = false;
+    bool ok = true, described = false, stopped = false, noisy = PQserverVersion(c) < 120000;
     r->affected = 0;
     for (PGresult *res; (res = PQgetResult(c)); PQclear(res)) {
         ExecStatusType status = PQresultStatus(res);
@@ -333,7 +361,11 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
                     }
                     break;
                 }
-                for (int x = 0; x < columns; x++) result_value(r, PQgetvalue(res, y, x), (size_t)PQgetlength(res, y, x), PQgetisnull(res, y, x));
+                for (int x = 0; x < columns && noisy; x++) {
+                    int kind = PQgetisnull(res, y, x) ? 0 : decimals(PQftype(res, x));
+                    if (kind) shorten(PQgetvalue(res, y, x), kind == 1);
+                }
+                for (int x = 0; x < columns; x++) result_value(r, PQgetvalue(res, y, x), noisy ? strlen(PQgetvalue(res, y, x)) : (size_t)PQgetlength(res, y, x), PQgetisnull(res, y, x));
             }
             if (status == PGRES_TUPLES_OK) r->affected = strtoull(PQcmdTuples(res), NULL, 10);
         } else if (status == PGRES_COMMAND_OK) {
@@ -547,7 +579,7 @@ static void pg_put_words(const Load *l, Buf *out) {
     }
     free(set.data);
     load_names(l, out, ", put AS (INSERT INTO ");
-    buf_say(out, " OVERRIDING SYSTEM VALUE SELECT ");
+    buf_say(out, PQserverVersion(l->s->conn) < 100000 ? " SELECT " : " OVERRIDING SYSTEM VALUE SELECT ");
     load_each(l, out, EVERY, ", ", "@");
     // Every part of this sees the table as it was before.
     buf_say(out, " FROM once bloodql_a WHERE NOT EXISTS (SELECT 1 FROM ");
@@ -601,7 +633,8 @@ static bool pg_load_begin(Session *s, Load *l, Result *r) {
     if (l->there) {
         Buf make = { 0 }, put = { 0 };
         load_make_waiting(l, &make);
-        buf_say(&make, "; ALTER TABLE pg_temp.bloodql_rows ADD bloodql_n bigint GENERATED ALWAYS AS IDENTITY");
+        buf_say(&make, "; ALTER TABLE pg_temp.bloodql_rows ADD bloodql_n ");
+        buf_say(&make, PQserverVersion(s->conn) < 100000 ? "bigserial" : "bigint GENERATED ALWAYS AS IDENTITY");
         buf_add(&make, "", 1);
         bool ok = simple(s, r, make.data);
         free(make.data);

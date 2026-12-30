@@ -69,6 +69,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.flipped = []
     s.facts = []
     s.wants_inside = 0
+    s.wants_past = 0
+    s.past_path = ""
     s.inside_problem = ""
     s.wants_tables = 0
     s.wants_fields = 0
@@ -375,7 +377,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 vigil_came(mut s, ticket, picked)
                 if away { swap(mut s) }
                 if s.selected >= s.grid.rows { s.selected = 0 }
-                if !away { hunt_column(mut s) }
+                if !away { hunt_column(mut s); rows_known(mut s) }
                 s.asked_with = AskedWith { filter: s.filtered.clone(), sorts: s.sorts.clone() }
                 rows_settled(mut s)
                 if s.fields_rough { s.fields_rough = false; ask_fields(mut s) }
@@ -424,6 +426,14 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             if ticket == s.wants_inside && ticket != 0 {
                 s.wants_inside = 0
                 inside_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
+            if ticket == s.wants_past && ticket != 0 {
+                s.wants_past = 0
+                let facts: Vec<bloodql.catalog.Fact> = [bloodql.catalog.Fact { section: "Definition", name: "", kind: "", detail: "", value: "", note: "" }]
+                if done.status == .Ok { bloodql.catalog.add_script(mut facts, done) }
+                for f in facts { if f.section == "Definition" { s.past_script = f.value.clone() } }
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
@@ -483,6 +493,7 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         let first = !s.listed
         s.listed = true
         if marked is .Some(o) { s.map.picked = again(s.has.objects, o) }
+        name_server(mut s)
         if first && before is .Some(o) {
             // It was opened from the list of the last time. By now it may be another one, or gone.
             let now = again(s.has.objects, o)
@@ -574,7 +585,7 @@ fn connect(mut s: State, mut next: ui.Cmds<Msg>) needs { bloodql.db.Engines, std
     s.link_problem = ""
     if std.text.contains(s.link, "dashboard.convex.dev") { s.link_problem = "This is the address of the dashboard. Copy the Cloud URL from the settings of the deployment."; return }
     let .Some((c, password)) = bloodql.connection.from_paste(s.link) else {
-        s.link_problem = "Start with postgres://, mysql://, clickhouse://, sqlserver://, trino:// or d1://, paste the Cloud URL of a Convex deployment, or use a file ending in .db, .sqlite or .duckdb"
+        s.link_problem = "Start with postgres://, mysql://, clickhouse://, sqlserver://, trino:// or d1://, paste the Cloud URL of a Convex deployment, or use a file ending in .db or .sqlite"
         return
     }
     // A service opens with a key, so what is missing is asked for in the form, with the rest filled in.
@@ -1115,7 +1126,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         }
         .ReadPart(line, path) => {
             let kind = kind_of(s)
-            let text = match s.reading { .Some(r) => if path { path_to(r, line, kind) } else { part_at(r, line) }, .None => "" }
+            let text = match s.reading { .Some(r) => if path { path_to(r, line, kind, bloodql.catalog.maria(s.has.server)) } else { part_at(r, line) }, .None => "" }
             copy_out(mut s, text, if path { "Copied the path" } else { "Copied the value" })
         }
         .Follow => { follow_cell(mut s); in_list(mut s, mut c) }
@@ -1145,6 +1156,22 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Duplicate(board, i) => duplicate(mut s, board, i)
         .CopyQuery(i) => { keep_query(mut s); if i < s.queries.len() { if query_text(s, s.queries[i]) is .Some(sql) { copy_out(mut s, sql, "Copied the SQL") } } }
         .Put(text) => copy_out(mut s, text, if std.text.contains(text, " ") || text.len() > 60 { "Copied" } else { "Copied $text" })
+        .Past(i, waits) => {
+            if i >= s.has.objects.len() { return }
+            // The script says what the columns with the times are called. What is on screen stays while it comes.
+            if !waits {
+                s.past_path = s.has.objects[i].path(kind_of(s))
+                s.past_script = if looks_inside(s) && s.table == .Some(i) && s.wants_inside == 0 { script(s) } else { "" }
+                if s.past_script == "" { if bloodql.catalog.script_statement(kind_of(s), s.has.objects[i], s.has.server) is .Some(more) { s.wants_past = ask(mut s, more.clone(), 10) } }
+            }
+            if s.past_path == "" { return }
+            if s.wants_past != 0 { c.after(std.time.millis(5), .Past(i, true)); return }
+            let sql = bloodql.changes.past_sql(kind_of(s), s.past_path, s.past_script)
+            s.past_path = ""
+            react(mut s, .NewWith(move sql), mut c)
+            // It only reads, and whoever chose it wants to see the rows.
+            react(mut s, .Run, mut c)
+        }
         .NewWith(sql) => { if s.screen != .Queries { react(mut s, .Show(.Queries), mut c) }; new_query(mut s, sql); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .ForgetRun(i) => { if i < s.runs.len() { if bloodql.library.forget_run(s.folder, s.runs[i].at) { let _ = s.runs.remove(i) catch { _ => return } } else { tell(mut s, "It could not be removed, so the history stays as it was") } } }
         .ClearHistory => { clear_history(mut s) }
@@ -1764,6 +1791,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.wants_save != 0 { tell(mut s, "Saving. One moment."); return }
             if may_go(mut s, true) { s.leaves = .Window }
         }
+        .ZoomWindow => { s.zoom_window = true }
         .Window(does) => window_do(mut s, move does, mut c)
         .Return(on) => { s.prefs.start = if on { "return" } else { "connections" }; keep_settings(mut s) }
     }
@@ -1961,7 +1989,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     state.most = state.prefs.rows
     open_library(mut state)
     state.schedules = bloodql.schedules.load(state.folder) catch { _ => [] }
-    provide { ui.WindowHost, bloodql.db.Engines, bloodql.picture.Pictures } {
+    provide { ui.WindowHost, ui.WindowZoom, bloodql.db.Engines, bloodql.picture.Pictures } {
         bloodql.db.Engines.window(1)
         if rows > 0 { sample(mut state, rows) }
         listen(mut state)
@@ -2029,6 +2057,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                     // A new window is there from the next round on.
                     let handle = r.window_handle(w)
                     if handle == 0 { continue }
+                    if a.wins[k].zoom_window {
+                        a.wins[k].zoom_window = false
+                        ui.WindowZoom.toggle(handle)
+                    }
                     if ui.WindowHost.panel_origin(handle, mut place[..]) != 0 { a.wins[k].stands = .Some((place[0].to_i64(), place[1].to_i64())) }
                     let size = size_that_fits(a.wins[k].prefs.size, a.wins[k].letters.size, a.wins[k].win)
                     if a.wins[k].letters.size != size {

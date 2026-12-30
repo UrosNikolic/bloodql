@@ -10,6 +10,10 @@ Search for Import from another app. BloodQL reads the connections of DBeaver, Da
 
 The Network page of a connection goes through SSH, with one or more servers on the way, a SOCKS or HTTP proxy, or a command of your own that makes the tunnel. Write several jump servers with commas between them, first the one you reach first. Your OpenSSH settings and keys work as they are, and an SSH agent that listens somewhere else, such as the one of 1Password, only needs the path of its socket. With a jump server on the way, BloodQL asks for the SSH password every time and keeps none. A SQLite file on another computer opens over SSH too, and all it needs there is Python 3.
 
+## MariaDB
+
+Choose MariaDB or paste an address such as `mariadb://ana@db.example.com/shop`. Every way it has to sign in with a password works, `ed25519` and PARSEC included. When you call it MySQL by mistake, BloodQL notices and gives it the right name. Work with MariaDB has the rest.
+
 ## SQL Server
 
 Choose SQL Server or paste an address such as `sqlserver://ana@db.example.com/shop`. A connection string of .NET, ODBC or Java works as it is, such as `Server=db.example.com;Database=shop;User Id=ana;Password=…`. One of several servers on a computer is written with its name, as in `db.example.com\SALES`, and BloodQL asks for its port.

@@ -32,6 +32,8 @@ pub struct Model {
     pub name: str = ""
     /// How hard it thinks, as low, medium or high. Empty leaves that to the model.
     pub effort: str = ""
+    /// Which request went out. Saved conversations from before Responses used Chat Completions.
+    pub responses: bool = false
 }
 
 /// The model of Anthropic that is used until somebody chooses another one.
@@ -94,7 +96,54 @@ pub fn Model.headers(m: Model) -> str {
     out
 }
 
+@derive(Eq, std.Json)
+struct ChatModel { name: str, effort: str }
+
+/// Responses is the first choice on OpenAI. Only remember exceptions that actually answered
+/// through Chat Completions. No keys, addresses or conversation data belong in the cache.
+@derive(std.Json)
+pub struct OpenAiRoutes {
+    chat: Vec<ChatModel> = []
+}
+
+pub fn OpenAiRoutes.pick(r: OpenAiRoutes, m: Model) -> Model {
+    let chosen = m.clone()
+    chosen.responses = m.maker == .OpenAi && !std.Vec.contains(r.chat, ChatModel { name: m.name.clone(), effort: m.effort.clone() })
+    chosen
+}
+
+pub fn OpenAiRoutes.remember(mut r: OpenAiRoutes, m: Model, answer: Turn) -> bool {
+    if m.maker != .OpenAi || m.responses || answer.bits.len() == 0 || (answer.stop != "stop" && answer.stop != "tool_calls") { return false }
+    let model = ChatModel { name: m.name.clone(), effort: m.effort.clone() }
+    if std.Vec.contains(r.chat, model) { return false }
+    r.chat.push(move model)
+    true
+}
+
+priv fn responses(m: Model) -> bool { m.maker == .OpenAi && m.responses }
+
+/// A missing model and an incompatible endpoint can both be a 404 with model_not_found.
+/// Only try again when the error specifically rules out Responses for this model.
+priv fn rejects_responses(status: str, said: str) -> bool {
+    if status != "400" && status != "404" && status != "422" { return false }
+    let doc = std.json.Value.parse(said) catch { _ => return false }
+    let error = doc.get("error") catch { _ => return false }
+    let code = word(error, "code")
+    if code == "unsupported_endpoint" || code == "endpoint_not_supported" { return true }
+    let param = word(error, "param")
+    if param != "" && param != "model" || code == "unsupported_parameter" || code == "unsupported_value" { return false }
+    let why = std.text.replace(std.text.lower(word(error, "message")), " the ", " ")
+    if !std.text.contains(why, "model") { return false }
+    for endpoint in ["responses api", "v1/responses", "/v1/responses"] {
+        for phrase in ["not supported with", "not supported in", "not supported on", "does not support"] {
+            if std.text.contains(why, "$phrase $endpoint") { return true }
+        }
+    }
+    false
+}
+
 pub fn Model.chat(m: Model) -> str {
+    if responses(m) { return "${m.base()}/responses" }
     match m.maker {
         .Anthropic => "${m.base()}/messages"
         .Gemini => "${m.base()}/models/${in_address(gemini_id(m.name))}:streamGenerateContent?alt=sse"
@@ -250,7 +299,12 @@ priv fn tools_json(m: Model) -> str {
         match m.maker {
             .Anthropic => out.push("{\"name\":${q(t.name)},\"description\":${q(t.about)},\"eager_input_streaming\":true,\"input_schema\":$takes}")
             .Gemini => out.push("{\"name\":${q(t.name)},\"description\":${q(t.about)},\"parameters\":$takes}")
-            _ => out.push("{\"type\":\"function\",\"function\":{\"name\":${q(t.name)},\"description\":${q(t.about)},\"parameters\":$takes}}")
+            _ => {
+                let f = "\"name\":${q(t.name)},\"description\":${q(t.about)},\"parameters\":$takes"
+                // Keep optional arguments optional, as in Chat Completions.
+                if responses(m) { out.push("{\"type\":\"function\",\"strict\":false,$f}") }
+                else { out.push("{\"type\":\"function\",\"function\":{$f}}") }
+            }
         }
     }
     out.push(if m.maker == .Gemini { "]}]" } else { "]" })
@@ -285,6 +339,7 @@ priv fn call_id(id: str, turn: u64, at: u64) -> str { if id == "" { "call_${turn
 /// The body of a request with the first `upto` turns. The same talk always gives the same text, up to where it went on.
 pub fn body(t: Talk, m: Model, upto: u64) -> str {
     let n = std.num.min<u64>(upto, t.turns.len())
+    if responses(m) { return response_body(t, m, n) }
     match m.maker {
         .Anthropic => anthropic(t, m, n)
         .Gemini => gemini(t, m, n)
@@ -370,6 +425,33 @@ priv fn gemini(t: Talk, m: Model, n: u64) -> str {
     out
 }
 
+/// Keep the conversation here. Send back the model's items in order, including encrypted reasoning
+/// and the phase of each message, then answer its calls by call_id.
+priv fn response_body(t: Talk, m: Model, n: u64) -> str {
+    let out = "{\"model\":${q(m.name)},\"stream\":true,\"store\":false,\"instructions\":${q(t.system)}"
+    if m.effort != "" { out.push(",\"reasoning\":{\"effort\":${q(m.effort)}}") }
+    let input: Vec<str> = []
+    for i in 0..n {
+        let turn: view Turn = t.turns[i]
+        if !goes_back(turn) { continue }
+        if turn.asks { input.push("{\"role\":\"user\",\"content\":${q(turn.asked())}}"); continue }
+        for b in turn.bits {
+            if turn.maker == .OpenAi && b.raw != "" { input.push(b.raw.clone()); continue }
+            // A conversation may have begun on another model.
+            if b.call is .Some(k) {
+                let c: view Call = turn.calls[k]
+                input.push("{\"type\":\"function_call\",\"call_id\":${q(call_id(c.id, i, k))},\"name\":${q(c.name)},\"arguments\":${q(c.args)}}")
+            } else if b.text != "" { input.push("{\"role\":\"assistant\",\"content\":${q(b.text)}}") }
+        }
+        for k in 0..turn.calls.len() {
+            let c: view Call = turn.calls[k]
+            input.push("{\"type\":\"function_call_output\",\"call_id\":${q(call_id(c.id, i, k))},\"output\":${q(c.result ?? NO_RESULT.clone())}}")
+        }
+    }
+    out.push(",\"input\":[${std.text.join(input, ",")}],\"tools\":${tools_json(m)}}")
+    out
+}
+
 priv fn plain(t: Talk, m: Model, n: u64) -> str {
     let out = "{\"model\":${q(m.name)},\"stream\":true"
     if m.effort != "" { out.push(",\"reasoning_effort\":${q(m.effort)}") }
@@ -436,6 +518,7 @@ priv fn Part.pieces(p: Part) -> str {
 /// An answer while it arrives.
 pub struct Hearing {
     pub maker: Maker = .Nobody
+    started: bool = false
     parts: Vec<Part> = []
     pub stop: str = ""
     pub why: str = ""
@@ -444,6 +527,14 @@ pub struct Hearing {
     pub over: bool = false
     pub took: u64 = 0
     pub gave: u64 = 0
+}
+
+/// Only an initial HTTP rejection may change the endpoint. Never resend a stream or retry twice.
+pub fn Hearing.fallback(h: Hearing, m: Model, status: str, said: str) -> Option<Model> {
+    if h.started || !responses(m) || !rejects_responses(status, said) { return .None }
+    let next = m.clone()
+    next.responses = false
+    .Some(move next)
 }
 
 priv fn Hearing.part(h: Hearing, at: u64) -> Option<u64> { for i in 0..h.parts.len() { if h.parts[i].at == at { return .Some(i) } }; .None }
@@ -457,6 +548,7 @@ pub fn Hearing.busy_with(h: Hearing) -> Option<str> {
 
 /// Takes one event of the server.
 pub fn Hearing.hear(mut h: Hearing, event: str) {
+    h.started = true
     if event == "[DONE]" { h.over = true; return }
     // A server may send things that are not known here yet, and those are passed over.
     let e = std.json.Value.parse(event) catch { _ => return }
@@ -465,7 +557,84 @@ pub fn Hearing.hear(mut h: Hearing, event: str) {
     match h.maker {
         .Anthropic => hear_anthropic(mut h, e)
         .Gemini => hear_gemini(mut h, e)
+        .OpenAi => if has(e, "choices") { hear_plain(mut h, e) } else { hear_response(mut h, e) }
         _ => hear_plain(mut h, e)
+    }
+}
+
+/// Show text as it arrives. Only the final response has all the items in order, with the
+/// encrypted reasoning and complete arguments. A broken stream must never run a call.
+priv fn hear_response(mut h: Hearing, e: std.json.Value) {
+    let at = number(e, "output_index")
+    match word(e, "type") {
+        "response.output_item.added" => {
+            let item = e.get("item") catch { _ => return }
+            h.parts.push(Part { at, kind: if word(item, "type") == "message" { "text" } else { "pending" }, start: "", name: word(item, "name") })
+        }
+        "response.output_text.delta" | "response.refusal.delta" => {
+            if h.part(at) is .Some(i) { h.parts[i].text.push(word(e, "delta")) }
+        }
+        "response.completed" | "response.incomplete" | "response.failed" => {
+            let response = e.get("response") catch { _ => return }
+            response_end(mut h, response)
+        }
+        "error" => { h.wrong = word(e, "message"); h.over = true }
+        _ => { if word(e, "object") == "response" { response_end(mut h, e) } }
+    }
+}
+
+priv fn response_end(mut h: Hearing, r: std.json.Value) {
+    h.model = word(r, "model")
+    if has(r, "usage") {
+        let u = r.get("usage") catch { _ => return }
+        h.took = number(u, "input_tokens")
+        h.gave = number(u, "output_tokens")
+    }
+    h.over = true
+    match word(r, "status") {
+        "completed" => h.stop = "stop"
+        "incomplete" => {
+            let details = r.get("incomplete_details") catch { _ => std.json.Value.Null }
+            match word(details, "reason") {
+                "max_output_tokens" => h.stop = "length"
+                "content_filter" => h.stop = "content_filter"
+                _ => h.wrong = "The answer broke off. Try again."
+            }
+        }
+        _ => {
+            h.wrong = trouble_in(r.encode())
+            if h.wrong == "" { h.wrong = "The answer broke off. Try again." }
+            return
+        }
+    }
+    let output = r.get("output") catch { _ => return }
+    h.parts = []
+    for item in items(output) {
+        let at = h.parts.len()
+        match word(item, "type") {
+            "reasoning" => h.parts.push(Part { at, kind: "thinking", start: item.encode() })
+            "message" => {
+                let text = ""
+                for piece in items(item.get("content") catch { _ => continue }) {
+                    match word(piece, "type") {
+                        "output_text" => text.push(word(piece, "text"))
+                        "refusal" => { text.push(word(piece, "refusal")); h.stop = "refusal" }
+                        _ => ()
+                    }
+                }
+                h.parts.push(Part { at, kind: "text", start: item.encode(), text: move text })
+            }
+            "function_call" => {
+                if h.stop != "stop" { continue }
+                let (id, name, args) = (word(item, "call_id"), word(item, "name"), word(item, "arguments"))
+                if id == "" || name == "" || std.text.trim(args) == "" || (has(item, "status") && word(item, "status") != "completed") {
+                    h.wrong = "A tool call was incomplete. Try again."
+                    return
+                }
+                h.parts.push(Part { at, kind: "tool_use", start: item.encode(), id: move id, name: move name, text: move args })
+            }
+            _ => ()
+        }
     }
 }
 
@@ -591,6 +760,7 @@ pub fn Hearing.turn(h: Hearing, whole: bool) -> Turn {
                     let raw = match h.maker {
                         .Anthropic => "{\"type\":\"text\",\"text\":${q(p.text)}}"
                         .Gemini => p.pieces()
+                        .OpenAi => p.start.clone()
                         _ => ""
                     }
                     out.bits.push(Bit { raw: move raw, text: if has_text { p.text.clone() } else { "" } })
@@ -602,12 +772,13 @@ pub fn Hearing.turn(h: Hearing, whole: bool) -> Turn {
                 let fine = (std.json.Value.parse(args) catch { _ => std.json.Value.Null }).is_object()
                 // What cannot be read is told to the model, and never used.
                 if !fine { args = "{\"INVALID_JSON\":${q(p.text)}}" }
-                out.bits.push(Bit { raw: if h.maker == .Gemini { p.start.clone() } else { "" }, call: .Some(out.calls.len()) })
+                out.bits.push(Bit { raw: if h.maker == .Gemini || h.maker == .OpenAi { p.start.clone() } else { "" }, call: .Some(out.calls.len()) })
                 out.calls.push(Call { id: p.id.clone(), name: p.name.clone(), args: move args, result: if fine { .None } else { .Some("{\"INVALID_JSON\":${q(p.text)}}") }, wrong: !fine })
             }
             "thinking" => {
                 if ready && h.maker == .Anthropic { out.bits.push(Bit { raw: "{\"type\":\"thinking\",\"thinking\":${q(p.text)},\"signature\":${q(p.sign)}}" }) }
                 else if ready && h.maker == .Gemini { out.bits.push(Bit { raw: p.pieces() }) }
+                else if ready && h.maker == .OpenAi { out.bits.push(Bit { raw: p.start.clone() }) }
             }
             _ => { if ready && (h.maker == .Anthropic || h.maker == .Gemini) { out.bits.push(Bit { raw: p.start.clone() }) } }
         }
@@ -625,7 +796,7 @@ pub fn Turn.waits(t: Turn) -> bool {
     match t.maker {
         .Anthropic => t.stop == "tool_use"
         .Gemini => t.stop == "STOP"
-        _ => t.stop != "length" && t.stop != "content_filter" && t.stop != "stopped"
+        _ => t.stop != "length" && t.stop != "content_filter" && t.stop != "stopped" && t.stop != "refusal"
     }
 }
 

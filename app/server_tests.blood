@@ -8,7 +8,7 @@ priv fn tell_all(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { b
 }
 
 priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
-    assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.of(sql)])
+    assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.looks(sql)])
     // Only its own answer, since one of another server may still come in late.
     let r = bloodql.db.wait_for(session, 3, 30_000)
     if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
@@ -21,9 +21,9 @@ priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.d
 
 priv fn found(all: Loads, words: str) -> Option<Load> { for one in all.list { if std.text.contains(std.text.lower(one.sql), words) { return .Some(one.clone()) } }; .None }
 
-priv const LAB: [(bloodql.db.Kind, u32, str, str); 6] = [
-    (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
-    (.MySql, 3, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
+priv const LAB: [(bloodql.db.Kind, u32, str, str); 12] = [
+    (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56504/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56506/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56510/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56512/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
+    (.MySql, 3, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56306' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56331' dbname='shop' user='root' sslmode='disable'", "lab-only"),
     (.ClickHouse, 4, "host='127.0.0.1' port='56424' dbname='shop' user='default' sslmode='disable'", "lab-only"), (.ClickHouse, 4, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
 ]
 
@@ -34,6 +34,7 @@ test "SERVER-01 the costliest statements are counted right on every server" {
             let s = bloodql.db.Engines.open(engine, link, password, "", "", "")
             defer bloodql.db.Engines.close(s)
             let (schema, version) = ("", 0u64)
+            let maria = kind == .MySql && bloodql.catalog.maria(bloodql.lab_server(link))
             if kind == .Postgres {
                 assert tell_all(s, .Plain, "create extension if not exists pg_stat_statements") == ""
                 let facts = table(s, probe())
@@ -48,14 +49,17 @@ test "SERVER-01 the costliest statements are counted right on every server" {
             if kind == .ClickHouse { assert tell_all(s, .Plain, "system flush logs") == "" }
             let now = loads(table(s, ask))
             let fresh = since(now, before)
-            let .Some(one) = (if kind == .Postgres { found(fresh, "from orders where customer_id") } else { found(fresh, "4171") }) else { assert "$link has it" == ""; return }
+            let .Some(one) = (if kind == .Postgres || maria { found(fresh, "from orders where customer_id") } else { found(fresh, "4171") }) else { assert "$link has it" == ""; return }
             assert "$link ${one.calls.to_u64()}" == "$link 7"
             assert one.total > 0.0 || kind == .ClickHouse
-            assert one.slowest <= now.all && now.all > 0.0 && one.rows > 0.0
+            assert one.slowest <= now.all && (one.slowest > 0.0 || kind != .Postgres || std.text.contains(link, "56504")) && now.all > 0.0 && one.rows > 0.0
             if kind != .Postgres { assert (one.looked ?? 0.0) >= one.rows } else { assert (one.bytes ?? 0.0) >= 8192.0 }
-            assert (now.over ?? 0.0) > 0.0
+            assert (now.over ?? 0.0) > 0.0 || kind == .Postgres && bloodql.lab_server(link) < 140_000
             // It can be planned as it was recorded, though PostgreSQL has no values any more.
-            let steps = plan_steps(kind, one.sql)
+            let server = if kind == .Postgres || maria { bloodql.lab_server(link) } else { 0 }
+            let steps = plan_steps(kind, one.sql, "", server)
+            // Neither does MariaDB, and it has no way to plan without them.
+            if maria || bloodql.catalog.older(server, 120_000) { assert steps.len() == 0 && unplanned(kind, one.sql, server) != ""; continue }
             let work: Vec<bloodql.db.Statement> = []
             for sql in steps { work.push(bloodql.db.Statement.of(sql)) }
             assert bloodql.db.run(s, 3, .Read, 0, work)
@@ -227,5 +231,48 @@ test "TRINO-12 the server page of Trino counts, shows what runs, stops it and li
         assert wrong == ""
         bloodql.db.Engines.close(look)
         bloodql.db.Engines.close(other)
+    }
+}
+
+test "SERVER-07 a statement recorded with question marks gets a field for each value" {
+    // Older servers leave question marks behind, and one of them can be an operator.
+    assert to_fill(.Postgres, "select * from a where b = ? and tags ? ? and c in (?, ?) limit ? -- ?", 90_426) == "select * from a where b = :value_1 and tags ? :value_2 and c in (:value_3, :value_4) limit :value_5 -- ?"
+    assert to_fill(.Postgres, "select tags ? 'a'", 140_000) == "select tags ? 'a'"
+    // Without its values it cannot be planned before version 12, and one that has none can.
+    assert plan_steps(.Postgres, "select * from a where b = ?", "", 90_426).len() == 0 && plan_steps(.Postgres, "select * from a", "", 90_426) == ["explain (format json) select * from a"]
+    assert std.text.contains(unplanned(.Postgres, "select * from a where b = $$1", 110_000), "PostgreSQL 12 and later can") && unplanned(.Postgres, "select * from a where b = $$1", 120_000) == ""
+}
+
+@tag("lab")
+test "MARIA-19 a user with few rights is told the one line that opens each page of the server" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Stdio = std.sys.SystemStdio } {
+        for port in ["56306", "56331", "56480", "56490"] {
+            let root = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(root)
+            // Counting is off on many servers of MariaDB, so that page comes last and is asked only where it is on.
+            for (page, sql, piece) in [
+                ("Users", bloodql.people.everybody(.MySql), "on mysql.*")
+                ("Running now", running(.MySql), "process on *.*")
+                ("Costliest statements", costliest(.MySql, "", 0, 0, 50), "on performance_schema.*")
+            ] {
+                for one in ["drop user if exists few_rights", "create user few_rights identified by 'lab-only'", "grant select on shop.orders to few_rights"] { assert tell_all(root, .Plain, one) == "" }
+                let own = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='few_rights' sslmode='require'", "lab-only", "", "", "")
+                assert bloodql.db.run(own, 3, .Read, 500, [bloodql.db.Statement.looks(sql)])
+                let no = bloodql.db.wait_for(own, 3, 30_000)
+                bloodql.db.Engines.free(no.handle)
+                bloodql.db.Engines.close(own)
+                let .Some(o) = refusal(.MySql, no.failure.message, "few_rights") else { assert "$port $page ${no.failure.message}" == "refused"; continue }
+                assert std.text.contains(o.sql, piece) || "$port $page ${o.sql} ${no.failure.message}" == ""
+                for one in std.text.split(o.sql, "; ") { assert tell_all(root, .Plain, std.text.replace(one, "'user'@'host'", "few_rights")) == "" }
+                // The line is enough, and no second refusal follows.
+                let again = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='few_rights' sslmode='require'", "lab-only", "", "", "")
+                assert bloodql.db.run(again, 3, .Read, 500, [bloodql.db.Statement.looks(sql)])
+                let r = bloodql.db.wait_for(again, 3, 30_000)
+                bloodql.db.Engines.free(r.handle)
+                bloodql.db.Engines.close(again)
+                assert "$port $page ${r.failure.message}" == "$port $page "
+            }
+            assert tell_all(root, .Plain, "drop user few_rights") == ""
+        }
     }
 }

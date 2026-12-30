@@ -137,12 +137,21 @@ priv fn any(s: str, t: Span, words: [str]) -> bool {
     false
 }
 
+/// Whether this begins a vector index or a period of MariaDB. Both words are also names that a column can have.
+pub fn names_no_column(s: str, t: Span) -> bool {
+    let next = token(s, t.to)
+    return is(s, t, "vector") && any(s, next, ["key", "index"]) || is(s, t, "period") && is(s, next, "for")
+}
+
+/// Whether `without system versioning` begins here. In other databases a type goes on with `without time zone`.
+pub fn forgets(s: str, t: Span) -> bool { any(s, t, ["with", "without"]) && is(s, token(s, t.to), "system") }
+
 /// The definition of one column, or nothing when the script has no such column.
 pub fn column(s: str, name: str) -> Option<Span> {
     let near: Option<Span> = .None
     for d in definitions(s) {
         let t = token(s, d.from)
-        if any(s, t, ["constraint", "primary", "unique", "check", "foreign", "key", "index", "fulltext", "spatial", "exclude"]) { continue }
+        if any(s, t, ["constraint", "primary", "unique", "check", "foreign", "key", "index", "fulltext", "spatial", "exclude"]) || names_no_column(s, t) { continue }
         let own = plain(s[t.from..t.to].clone())
         // Some databases tell `a` from `A`, so the same letters come first.
         if own == name { return .Some(d) }
@@ -189,7 +198,7 @@ pub struct Wish {
     pub note: Option<str> = .None
 }
 
-const CLAUSES: [str; 20] = ["not", "null", "default", "comment", "auto_increment", "autoincrement", "collate", "generated", "as", "primary", "unique", "key", "references", "check", "constraint", "on", "invisible", "visible", "storage", "column_format"]
+const CLAUSES: [str; 21] = ["not", "null", "default", "comment", "auto_increment", "autoincrement", "collate", "generated", "as", "primary", "unique", "key", "references", "check", "constraint", "on", "invisible", "visible", "storage", "column_format", "compressed"]
 
 /// Where the default's value ends.
 priv fn past_value(s: str, at: u64) -> u64 {
@@ -216,7 +225,7 @@ pub fn changed(s: str, d: Span, w: Wish) -> str {
     // The type goes on until something that can only come after it.
     while at < d.to {
         let t = token(s, at)
-        if t.from >= d.to || t.to == t.from || any(s, t, CLAUSES) { break }
+        if t.from >= d.to || t.to == t.from || any(s, t, CLAUSES) || forgets(s, t) { break }
         if t.from != first.from && (is(s, t, "character") || is(s, t, "charset")) { break }
         at = if is(s, t, "(") { past_bracket(s, t) } else { t.to }
         end = at
@@ -258,13 +267,36 @@ pub fn changed(s: str, d: Span, w: Wish) -> str {
         at = stop
     }
     rest.push(s[kept..d.to])
-    // The character set has to stay right behind the type, so what is new goes last.
+    // The character set has to stay right behind the type, so what is new goes last. Only a check of MariaDB comes after everything,
+    // and every column with JSON has one there.
     let tail = std.text.trim(rest)
+    let check = ""
+    if std.text.starts_with(s[name.from..name.to], "`") {
+        let begin = 0u64
+        while begin < tail.len() {
+            let t = token(tail, begin)
+            if t.to == t.from { break }
+            if is(tail, t, "check") { check = tail[t.from..tail.len()].clone(); tail = std.text.trim(tail[0..t.from]).clone(); break }
+            begin = if is(tail, t, "(") { past_bracket(tail, t) } else { t.to }
+        }
+    }
     if tail != "" { out.push(" $tail") }
     if w.required is .Some(yes) { out.push(if yes { " not null" } else { " null" }) }
-    if w.default is .Some(value) { if value != "" { out.push(" default $value") } }
+    if w.default is .Some(value) { if value != "" { out.push(" default ${start_of(if std.text.starts_with(s[name.from..name.to], "`") { .MySql } else { .Postgres }, kind, value)}") } }
     if w.note is .Some(text) { out.push(" comment $text") }
+    if check != "" { out.push(" $check") }
     out
+}
+
+/// How a default is written for a type. MySQL takes one for long columns only between brackets, which MariaDB understands as well.
+pub fn start_of(kind: bloodql.db.Kind, type_: str, value: str) -> str {
+    if kind != .MySql || value == "" || value.byte(0) == '(' || std.text.lower(value) == "null" { return value.clone() }
+    let t = std.text.split(std.text.lower(std.text.trim(type_)), " ")[0]
+    for one in ["text", "blob", "json", "geometry", "point", "linestring", "polygon", "geometrycollection"] { if std.text.ends_with(t, one) { return "($value)" } }
+    // The time of now has to be as exact as the column.
+    let now = std.text.lower(value)
+    if (std.text.starts_with(t, "datetime(") || std.text.starts_with(t, "timestamp(")) && (now == "current_timestamp" || now == "now()" || now == "current_timestamp()") { return "current_timestamp${t[(if std.text.starts_with(t, "d") { 8u64 } else { 9u64 })..t.len()]}" }
+    value.clone()
 }
 
 /// The default of a column, written the way the script has it.
@@ -371,6 +403,13 @@ test "DDL-02 changes one thing about a column and leaves the rest alone" {
     assert one("create table t (a int DEFAULT NULL COMMENT 'x')", "a", Wish { required: .Some(true) }) == "a int COMMENT 'x' not null"
     assert one(my, "d", Wish { kind: .Some("bigint") }) == "`d` bigint NOT NULL AUTO_INCREMENT"
     assert default_of(ODD, "odd, name") == "'it''s, (fine)'" && default_of(ODD, "key") == "-1.5" && default_of(ODD, "plain") == "" && default_of(my, "b") == "b'0'" && default_of(my, "c") == "CURRENT_TIMESTAMP(6)"
+    // MariaDB takes nothing behind a check, and writes one for every column with JSON.
+    let maria = "CREATE TABLE `t` (\n  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT '{}' CHECK (json_valid(`j`)),\n  `quiet` text DEFAULT NULL WITHOUT SYSTEM VERSIONING,\n  `vector` int(11) DEFAULT NULL,\n  `period` text WITHOUT SYSTEM VERSIONING,\n  VECTOR KEY `v` (`vector`),\n  PERIOD FOR `period` (`a`, `b`)\n) WITH SYSTEM VERSIONING"
+    assert start_of(.MySql, "text", "''") == "('')" && start_of(.MySql, "datetime(6)", "current_timestamp") == "current_timestamp(6)" && start_of(.MySql, "varchar(9)", "''") == "''" && start_of(.Postgres, "text", "''") == "''" && start_of(.MySql, "longtext not null", "null") == "null"
+    assert one(maria, "j", Wish { required: .Some(true), default: .Some("'[]'"), note: .Some("'n'") }) == "`j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin not null default ('[]') comment 'n' CHECK (json_valid(`j`))"
+    assert one(maria, "quiet", Wish { required: .Some(true) }) == "`quiet` text WITHOUT SYSTEM VERSIONING not null"
+    assert one(maria, "vector", Wish { kind: .Some("bigint") }) == "`vector` bigint DEFAULT NULL"
+    assert one(maria, "period", Wish { kind: .Some("json") }) == "`period` json WITHOUT SYSTEM VERSIONING"
     let .Some(whole) = with_column(ODD, "plain", Wish { kind: .Some("int") }) else { assert false; return }
     assert whole == std.text.replace(ODD, " plain,", " plain int,")
 }

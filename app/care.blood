@@ -64,12 +64,12 @@ priv fn iceberg(path: str, seen: bool) -> Vec<Care> {
 }
 
 /// What can be done with one table, by its quoted path, or with the whole database when it is empty.
-pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill> = .None) -> Vec<Care> {
+pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill> = .None, server: u64 = 0) -> Vec<Care> {
     if kind == .Trino { return if path == "" { [] } else { iceberg(path, fill is .Some(_)) } }
     if fill is .Some(how) {
         // It holds no rows to look after before it is filled.
         let out: Vec<Care> = [refresh(path, how)]
-        if !how.empty { for w in list(kind, path) { out.push(w.clone()) } }
+        if !how.empty { for w in list(kind, path, .None, server) { out.push(w.clone()) } }
         return out
     }
     let one = path != ""
@@ -85,12 +85,19 @@ pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill>
                 about: "Reads a sample of the rows, so the database knows what is in them and picks better plans."
                 locks: "Everybody can read and write meanwhile."
             }]
-            if one {
+            if one && bloodql.catalog.older(server, 120_000) {
                 out.push(Care {
+                    key: "reindex", name: "Rebuild the indexes", sql: "reindex table$on", heavy: true
+                    about: "Builds every index anew. It helps when indexes have grown far larger than the rows need."
+                    locks: "Nobody can write to the table until it is done, and mostly nobody can read it either. From PostgreSQL 12 on this no longer blocks anybody."
+                })
+            }
+            if one {
+                if !bloodql.catalog.older(server, 120_000) { out.push(Care {
                     key: "reindex", name: "Rebuild the indexes", sql: "reindex table concurrently$on"
                     about: "Builds every index anew beside the old one and then swaps them. It helps when indexes have grown far larger than the rows need."
                     locks: "Everybody can read and write meanwhile. It takes room for a second copy of the indexes."
-                })
+                }) }
                 out.push(Care {
                     key: "rewrite", name: "Rewrite the table", sql: "vacuum (full, analyze)$on", heavy: true
                     about: "Writes the table anew without the empty room and gives that back to the disk. A normal vacuum is enough nearly always."
@@ -99,19 +106,33 @@ pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill>
             }
             out
         }
-        (.MySql, true) => [Care {
-            key: "analyze", name: "Analyze", sql: "analyze table$on"
-            about: "Reads a sample of the rows, so the database knows what is in them and picks better plans."
-            locks: "Everybody can read and write meanwhile."
-        }, Care {
-            key: "optimize", name: "Rewrite the table", sql: "optimize table$on"
-            about: "Writes the table and its indexes anew and gives empty room back to the disk."
-            locks: "Everybody can read and write meanwhile, except for a moment at the start and at the end. It takes room for a second copy."
-        }, Care {
-            key: "check", name: "Check", sql: "check table$on"
-            about: "Reads the whole table and its indexes and looks for damage. Nothing is changed."
-            locks: "Everybody can read and write meanwhile. A large table takes a while."
-        }]
+        (.MySql, true) => {
+            let maria = bloodql.catalog.maria(server)
+            let out: Vec<Care> = [Care {
+                key: "analyze", name: "Analyze", sql: "analyze table$on"
+                about: "Reads a sample of the rows, so the database knows what is in them and picks better plans."
+                locks: "Everybody can read and write meanwhile."
+            }]
+            if maria {
+                out.push(Care {
+                    key: "columns", name: "Study every column", sql: "analyze table$on persistent for all"
+                    about: "Reads the whole table and notes how the values of every column are spread, also of those without an index. Plans get much better where a filter leaves few rows."
+                    locks: "Everybody can read and write meanwhile. A large table takes a while."
+                })
+            }
+            out.push(Care {
+                // A table that keeps its history is only written anew when its old rows may be written too.
+                key: "optimize", name: "Rewrite the table", sql: "${if maria { "set statement system_versioning_alter_history = keep for " } else { "" }}optimize table$on"
+                about: "Writes the table and its indexes anew and gives empty room back to the disk."
+                locks: "Everybody can read and write meanwhile, except for a moment at the start and at the end. It takes room for a second copy."
+            })
+            out.push(Care {
+                key: "check", name: "Check", sql: "check table$on"
+                about: "Reads the whole table and its indexes and looks for damage. Nothing is changed."
+                locks: "Everybody can read and write meanwhile. A large table takes a while."
+            })
+            out
+        }
         (.SqlServer, true) => [Care {
             key: "analyze", name: "Update statistics", sql: "update statistics$on"
             about: "Reads a sample of the rows, so the database knows what is in them and picks better plans. The server does this by itself now and then."
@@ -173,7 +194,7 @@ pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill>
     }
 }
 
-pub fn find(kind: bloodql.db.Kind, path: str, key: str, fill: Option<bloodql.catalog.Fill> = .None) -> Option<Care> { for one in list(kind, path, fill) { if one.key == key { return .Some(one.clone()) } }; .None }
+pub fn find(kind: bloodql.db.Kind, path: str, key: str, fill: Option<bloodql.catalog.Fill> = .None, server: u64 = 0) -> Option<Care> { for one in list(kind, path, fill, server) { if one.key == key { return .Some(one.clone()) } }; .None }
 
 /// What Trino counted, which it answers as names with numbers.
 priv fn counted(rows: [Vec<Option<str>>]) -> str {

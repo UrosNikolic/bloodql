@@ -1,6 +1,7 @@
 #include "trino.h"
 #include "cross.h"
 #include "read.h"
+#include "vector.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -78,6 +79,7 @@ int kind_in(const char *type, char engine) {
         // The digits of the seconds stand before it, as in `timestamp(6) with time zone`.
         if (begins(type, "timestamp") && strcasestr(type, "with time zone")) return KIND_MOMENT;
     }
+    if (engine == 'm' && begins(type, "vector")) return KIND_NESTED;
     if (engine != 't') return kind_of(type);
     if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
     if (strcasecmp(type, "bit") == 0) return KIND_BOOL;
@@ -506,8 +508,8 @@ static bool is_json_null(const char *p, size_t n) {
 
 static void json_cell(Buf *o, const Cell *c, int kind, const char *type, char engine) {
     if (c->null) buf_say(o, "null");
-    // Trino hands lists out as JSON already.
-    else if (kind == KIND_NESTED && engine == 'r' && is_json(c->data, c->len)) buf_add(o, c->data, c->len);
+    // Trino hands lists out as JSON already, and a vector of MySQL looks like one.
+    else if (kind == KIND_NESTED && (engine == 'r' || engine == 'm') && is_json(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
     else if ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_BOOL && is_truth(c)) buf_say(o, c->data[0] == 't' || c->data[0] == '1' ? "true" : "false");
@@ -669,6 +671,7 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
         buf_add(o, c->data, c->len);
         return;
     }
+    if (kind == KIND_NESTED && engine == 'm' && vector_hex(o, c->data, c->len)) return;
     bool slashes = engine == 'm' || engine == 'c';
     // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
     bool stamp = engine == 't' && kind == KIND_STAMP && c->len > 10 && c->data[10] == ' ';

@@ -49,6 +49,9 @@ priv fn as_is(name: str, text: str) -> Made { Made { name: name.clone(), uses: t
 
 /// Statements in the order they have to run.
 priv struct Steps {
+    server: u64 = 0
+    /// The tables of MariaDB that keep their history, which it only changes when it is told that the old rows may change too.
+    history: Vec<str> = []
     undo: Vec<str> = []
     links_off: Vec<str> = []
     indexes_off: Vec<str> = []
@@ -91,6 +94,11 @@ priv fn moved(text: str, schema: str, to: str) -> str {
             out.push(to)
             copied = t.to + 1
             at = copied
+        } else if text.byte(t.from) == '\'' && std.text.starts_with(text[t.to..text.len()], "::regclass") {
+            // The sequence behind a serial column stands there as a text.
+            out.push(text[copied..t.from + 1])
+            out.push(moved(text[t.from + 1..t.to - 1].clone(), schema, to))
+            copied = t.to - 1
         }
     }
     out.push(text[copied..text.len()])
@@ -125,12 +133,17 @@ priv fn parts(kind: bloodql.db.Kind, script: str) -> Vec<Part> {
         else if one == "primary" && two == "key" { group = "primary" }
         else if (one == "foreign" && two == "key") || (one == "check" && two == "(") || (one == "unique" && two == "(") { group = "rule"; name = tight(text) }
         else if kind == .MySql && (one == "key" || one == "index") { group = "index"; name = next }
-        else if kind == .MySql && (one == "unique" || one == "fulltext" || one == "spatial") {
+        else if kind == .MySql && (one == "unique" || one == "fulltext" || one == "spatial" || one == "vector") {
             group = "index"
             let t = bloodql.ddl.token(text, later)
             name = bloodql.ddl.plain(text[t.from..t.to].clone())
         }
         else if kind == .ClickHouse && (one == "index" || one == "projection") { group = one; name = next }
+        else if kind == .MySql && one == "period" && two == "for" {
+            group = "period"
+            let t = bloodql.ddl.token(text, later)
+            name = bloodql.ddl.plain(text[t.from..t.to].clone())
+        }
         else {
             let t = bloodql.ddl.token(text, 0)
             name = bloodql.ddl.plain(text[t.from..t.to].clone())
@@ -228,6 +241,11 @@ priv fn tail(kind: bloodql.db.Kind, script: str) -> Vec<str> {
     }
     out
 }
+
+/// Taking the history of a MariaDB table on or off has words of its own.
+priv const HISTORY: str = "WITH SYSTEM VERSIONING"
+
+priv fn without_history(options: str) -> str { std.text.trim(std.text.replace(options, HISTORY, "")).clone() }
 
 /// How to take back one of those statements, or nothing.
 priv fn undone(kind: bloodql.db.Kind, schema: str, table: str, sql: str) -> str {
@@ -334,7 +352,9 @@ priv fn pg_columns(mine: Thing, model: Thing, from: str, to: str, table: str, mu
             steps.columns.push("alter table $table alter column $name set not null")
             d.lines.push("${n.name} becomes required")
         }
-        if numbered != was_numbered {
+        if numbered != was_numbered && bloodql.catalog.older(steps.server, 100_000) {
+            d.by_hand.push("${n.name} is numbered by the table itself, which PostgreSQL only knows since version 10")
+        } else if numbered != was_numbered {
             steps.columns.push(if numbered == "" { "alter table $table alter column $name drop identity" } else if was_numbered == "" { "alter table $table alter column $name add generated $numbered as identity" } else { "alter table $table alter column $name set generated $numbered" })
             d.lines.push(if numbered == "" { "${n.name} is no longer numbered" } else { "${n.name} is numbered" })
         }
@@ -509,7 +529,8 @@ priv fn rules(kind: bloodql.db.Kind, old: [Part], new: [Part], table: str, mut d
             continue
         }
         let off = if o.group == "primary" { "drop primary key" } else if o.group == "rule" { if kind == .MySql && link { "drop foreign key $name" } else { "drop constraint $name" } } else { "drop ${o.group} $name" }
-        if link { steps.links_off.insert(0, "alter table $table $off") catch { _ => () } } else if o.group == "primary" && kind == .MySql && part_of(new, "primary", "") is .Some(i) {
+        // A key of MariaDB can stand on a period, so that comes before the key and goes after it.
+        if o.group == "period" { steps.columns.insert(0, "alter table $table drop period for $name") catch { _ => () } } else if link { steps.links_off.insert(0, "alter table $table $off") catch { _ => () } } else if o.group == "primary" && kind == .MySql && part_of(new, "primary", "") is .Some(i) {
             // Both in one statement, because a numbered column is never without its key.
             steps.rules.insert(0, "alter table $table drop primary key, add ${new[i].text}") catch { _ => () }
         } else { steps.links_off.push("alter table $table $off") }
@@ -520,7 +541,7 @@ priv fn rules(kind: bloodql.db.Kind, old: [Part], new: [Part], table: str, mut d
         let before = part_of(old, n.group, n.name)
         if before is .Some(i) { if tight(old[i].text) == tight(n.text) { continue } }
         let sql = "alter table $table add ${n.text}"
-        if is_link(n.text) { steps.links.push(sql) } else if !(n.group == "primary" && kind == .MySql && before is .Some(_)) {
+        if n.group == "period" { steps.rules.insert(0, sql) catch { _ => () } } else if is_link(n.text) { steps.links.push(sql) } else if !(n.group == "primary" && kind == .MySql && before is .Some(_)) {
             steps.rules.push(sql)
             if kind == .ClickHouse && (n.group == "index" || n.group == "projection") { steps.rules.push("alter table $table materialize ${n.group} ${bloodql.catalog.name_in(kind, n.name)}") }
         }
@@ -578,6 +599,7 @@ priv fn at_the_end(old: [Part], new: [Part]) -> Vec<str> {
 priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: str, to: str, mut steps: Steps) -> Difference {
     let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone() }
     let table = path(kind, to, mine.object.name)
+    if kind == .MySql && (mine.object.kind == "table with history" || model.object.kind == "table with history") { steps.history.push(table.clone()) }
     let a = if kind == .SqlServer { mine.script.clone() } else { bare(mine.script, to) }
     let b = if kind == .SqlServer { made(kind, model, from, to) } else { bare(model.script, from) }
     let old = parts(kind, a)
@@ -615,6 +637,10 @@ priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: st
             // A table of Iceberg can take another format, order or partitions. The files that are there stay as they are.
             let more = trino_options(a, b)
             if more != "" { if std.text.contains(a, "format_version") && std.text.contains(b, "format_version") { steps.columns.push("alter table $table set properties $more"); d.lines.push("Other options, $more") } else { d.by_hand.push("Other options, $more") } }
+        } else if was != will && kind == .MySql && (std.text.ends_with(was, HISTORY) || std.text.ends_with(will, HISTORY)) {
+            if without_history(was) != without_history(will) { steps.columns.push("alter table $table ${without_history(will)}"); d.lines.push("Other options, ${without_history(will)}") }
+            if !std.text.ends_with(was, HISTORY) { steps.rules.insert(0, "alter table $table add system versioning") catch { _ => () }; d.lines.push("Keeps its history") }
+            if !std.text.ends_with(will, HISTORY) { steps.links_off.push("alter table $table drop system versioning"); d.lines.push("Without its history") }
         } else if was != will {
             if kind == .MySql && !std.text.contains(was, "PARTITION") && !std.text.contains(will, "PARTITION") { steps.columns.push("alter table $table $will"); d.lines.push("Other options, $will") } else { d.by_hand.push(if will == "" { "Without ${was}" } else { "Made with $will" }) }
         }
@@ -675,14 +701,17 @@ priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: boo
         d.lines = []
         for i in 0..now.len() {
             if spot(was, now[i]) is .Some(_) { continue }
-            steps.kinds.push("alter type $full add value ${now[i]}${if i > 0 { " after ${now[i - 1]}" } else if now.len() > 1 { " before ${now[1]}" } else { "" }}")
+            let add = "alter type $full add value ${now[i]}${if i > 0 { " after ${now[i - 1]}" } else if now.len() > 1 { " before ${now[1]}" } else { "" }}"
+            // All of this goes in one transaction, and older servers want that one alone.
+            if bloodql.catalog.older(steps.server, 120_000) { d.by_hand.push("PostgreSQL before 12 only adds ${now[i]} by itself. Run $add first"); continue }
+            steps.kinds.push(move add)
             d.lines.push("New value ${now[i]}")
         }
-    } else if (kind == .Postgres && (what == "materialized view" || (what == "view" && !longer))) || kind == .Sqlite || (kind == .MySql && what != "view") {
-        let drop = bloodql.objects.dropped(kind, own)
+    } else if (kind == .Postgres && (what == "materialized view" || (what == "view" && !longer))) || kind == .Sqlite || (kind == .MySql && what != "view" && !bloodql.catalog.maria(steps.server)) {
+        let drop = bloodql.objects.dropped(kind, own, steps.server)
         if what == "view" || what == "materialized view" { steps.no_views.push(Made { name: mine.object.name.clone(), uses: mine.script.clone(), text: drop }); steps.views.push(as_is(mine.object.name, will)); steps.moved.push(mine.object.name.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
     } else {
-        let next = bloodql.objects.edited(kind, own, will)
+        let next = bloodql.objects.edited(kind, own, will, steps.server)
         // SQL Server never changes the type or the start of a sequence, and a type not at all.
         let stays = kind == .SqlServer && (what == "sequence" && tight(sequence_head(mine.script)) != tight(sequence_head(bare(will, to))) || std.text.ends_with(what, "type"))
         if next == "" || stays || what == "materialized view" && kind != .Trino { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" || late && (kind == .SqlServer || kind == .Trino) { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
@@ -708,21 +737,30 @@ priv fn sequence_head(script: str) -> str {
     if to > from { script[from..to].clone() } else { "" }
 }
 
-/// Whether a sequence only counts for a numbered column, and comes and goes with it.
-priv fn counter(t: Thing, side: Side) -> bool {
-    if t.object.kind != "sequence" { return false }
+/// The table and the column a sequence counts for, when it goes with them.
+priv fn counted_by(t: Thing, side: Side) -> Option<(u64, bloodql.catalog.Fact)> {
+    if t.object.kind != "sequence" { return .None }
     let user = ""
     for f in t.facts { if f.name == "Used by" { user = bare(f.value, side.schema) } }
-    if user == "" { return false }
-    for other in side.things {
+    if user == "" { return .None }
+    for i in 0..side.things.len() {
+        let other: view Thing = side.things[i]
         if !like_table(other.object) { continue }
         // Cheap to rule out, because there can be thousands of both.
         if !std.text.starts_with(user, if user.byte(0) == '"' { "\"" } else { other.object.name.clone() }) { continue }
-        for f in columns(other) {
-            if std.text.contains(f.detail, "numbered") && (user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${bloodql.catalog.quoted(f.name)}") { return true }
-        }
+        for f in columns(other) { if user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${f.name}" { return .Some((i, f.clone())) } }
     }
-    false
+    .None
+}
+
+/// Whether a sequence only counts for a numbered column, and comes and goes with it.
+priv fn counter(t: Thing, side: Side) -> bool { if counted_by(t, side) is .Some((_, f)) { std.text.contains(f.detail, "numbered") } else { false } }
+
+/// Gives a sequence back to the serial column it counts for, and names the table.
+priv fn given_back(t: Thing, side: Side, to: str) -> Option<(str, str)> {
+    let .Some((i, f)) = counted_by(t, side) else { return .None }
+    let table = side.things[i].object.name.clone()
+    .Some((table.clone(), "alter sequence ${path(.Postgres, to, t.object.name)} owned by ${path(.Postgres, to, table)}.${bloodql.catalog.quoted(f.name)}"))
 }
 
 /// Whether a view only gained columns at its end, which is all that Postgres takes without making it again.
@@ -797,7 +835,7 @@ pub fn counts(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool {
     !(kind == .Sqlite && (o.kind == "index" || o.kind == "trigger")) && o.kind != "shadow table"
 }
 
-priv fn like_table(o: bloodql.catalog.Object) -> bool { o.kind == "table" || o.kind == "partitioned table" || o.kind == "partition" }
+priv fn like_table(o: bloodql.catalog.Object) -> bool { o.is_table() || o.kind == "partitioned table" || o.kind == "partition" }
 
 /// Whether it comes after the tables, because it reads them. SQL Server looks for a table while it makes a function, while
 /// other databases only look once it runs. A function that a table needs itself has to come before it.
@@ -812,7 +850,7 @@ priv fn after_tables(kind: bloodql.db.Kind, o: bloodql.catalog.Object, side: Sid
 priv fn called(o: bloodql.catalog.Object) -> str { if std.text.starts_with(o.detail, "(") { "${o.name}${o.detail}" } else { o.name.clone() } }
 
 priv fn same_thing(a: bloodql.catalog.Object, b: bloodql.catalog.Object, from: str, to: str) -> bool {
-    a.kind == b.kind && a.name == b.name && (a.kind != "function" && a.kind != "procedure" && a.kind != "aggregate" || bare(a.detail, to) == bare(b.detail, from))
+    (a.kind == b.kind || a.is_table() && b.is_table()) && a.name == b.name && (a.kind != "function" && a.kind != "procedure" && a.kind != "aggregate" || bare(a.detail, to) == bare(b.detail, from))
 }
 
 /// The script of a new thing, in the schema it goes to.
@@ -827,6 +865,7 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
         return std.text.replace(text, "N'SCHEMA', $place,", "N'SCHEMA', ${bloodql.edits.literal(kind, .Some(own.schema.clone()))},")
     }
     let text = if from == to { t.script.clone() } else if kind == .ClickHouse || kind == .Trino { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
+    if kind == .MySql && t.object.kind == "package" && std.text.starts_with(text, "set sql_mode") { return "$text\n\nset sql_mode = default" }
     if like_table(t.object) && kind != .Postgres { return bloodql.ddl.renamed(text, path(kind, to, t.object.name)) }
     text
 }
@@ -885,6 +924,8 @@ pub struct Afresh {
     pub links: Vec<(str, str)> = []
     pub last: Vec<(str, str)> = []
     pub views: Vec<(str, str)> = []
+    /// What gives a sequence back to its serial column. Only then does the table know its counter.
+    pub owned: Vec<(str, str)> = []
 }
 
 /// `tables` says which tables come along. The rest only comes when one of them needs it, or with `all`.
@@ -907,7 +948,10 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
             base.push(Made { name: name.clone(), uses: script.clone(), text: unlinked(kind, script) })
             for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
             for one in tail(kind, script) { out.last.push((name.clone(), one.clone())) }
-        } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else { kinds.push(as_is(name, script)) }
+        } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else {
+            kinds.push(as_is(name, script))
+            if kind == .Postgres { if given_back(t, model, to) is .Some((table, sql)) { if std.Vec.contains(tables.to_vec(), table) { out.owned.push((table.clone(), sql.clone())) } } }
+        }
     }
     // A type may need another one, so this goes on until nothing new is needed.
     let needed: Vec<bool> = []
@@ -948,9 +992,10 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
 }
 
 /// What has to change in `mine` to match `model`. Nothing runs here.
-pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
+/// `server` is the version of PostgreSQL that is changed.
+pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) -> Found {
     let out = Found { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain }, batches: kind == .SqlServer }
-    let steps = Steps {}
+    let steps = Steps { server }
     let from = model.schema.clone()
     let to = mine.schema.clone()
     for t in model.things {
@@ -970,7 +1015,10 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
                 for one in tail(kind, script) {
                     if kind == .SqlServer { steps.indexes.push(one.clone()) } else { steps.last.push(one.clone()) }
                 }
-            } else if after_tables(kind, t.object, model) { steps.views.push(as_is(t.object.name, script)) } else { steps.kinds.push(script) }
+            } else if after_tables(kind, t.object, model) { steps.views.push(as_is(t.object.name, script)) } else {
+                steps.kinds.push(script)
+                if kind == .Postgres { if given_back(t, model, to) is .Some((_, sql)) { steps.last.push(sql.clone()) } }
+            }
             out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: called(t.object) })
             continue
         }
@@ -994,7 +1042,7 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
         } else {
             let own = t.object.clone()
             own.schema = to.clone()
-            let drop = bloodql.objects.dropped(kind, own)
+            let drop = bloodql.objects.dropped(kind, own, steps.server)
             if drop == "" { d.by_hand.push("This cannot be deleted here") } else if kind == .SqlServer && t.object.kind != "view" && t.object.kind != "trigger" {
                 // What reads tables goes before them, and what tables are built on goes after.
                 if after_tables(kind, t.object, mine) { steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: drop }) } else { last_gone.push(drop) }
@@ -1022,7 +1070,11 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
             if !any && kind == .Postgres { out.work.push(bloodql.db.Statement.of("set local search_path = ${bloodql.catalog.name_in(kind, to)}, public")) ; out.work.push(bloodql.db.Statement.of("set local check_function_bodies = off")) }
             if !any && (kind == .MySql || kind == .Trino) { out.work.push(bloodql.db.Statement.of("use ${bloodql.catalog.name_in(kind, to)}")) }
             any = true
-            for one in split(kind, text) { out.work.push(bloodql.db.Statement.of(one)) }
+            for one in split(kind, text) {
+                let kept = false
+                for t in steps.history { if std.text.starts_with(one, "alter table $t ") { kept = true } }
+                out.work.push(bloodql.db.Statement.of(if kept { "set statement system_versioning_alter_history = keep for $one" } else { one }))
+            }
         }
         // SQLite rebuilds its tables once views and triggers are out of the way.
         if kind == .Sqlite && steps.rebuilds.len() > 0 && list.len() == steps.undo.len() && list == steps.undo {
@@ -1039,6 +1091,11 @@ priv fn split(kind: bloodql.db.Kind, text: str) -> Vec<str> {
     // A procedure of SQL Server keeps its last semicolon, because a merge does not run without one.
     if kind == .SqlServer { out.push(std.text.trim(text).clone()); return out }
     if kind == .MySql {
+        // A package of MariaDB comes in two halves.
+        if std.text.starts_with(text, "set sql_mode") || std.text.contains(std.text.lower(text), " package body ") {
+            for one in bloodql.editor.statements(text, kind) { out.push(text[one.from..one.to].clone()) }
+            return out
+        }
         let end = std.text.trim(text).clone()
         out.push(if end.ends_with(";") { end[0..end.len() - 1].clone() } else { end })
         return out

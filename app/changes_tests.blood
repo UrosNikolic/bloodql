@@ -68,7 +68,7 @@ test "ALTER-01 text that would leave its place is never put into a statement" {
 @tag("lab")
 test "ALTER-02 changes everything about a Postgres table in one go, or nothing" {
     provide { bloodql.db.Engines } {
-        for port in ["56414", "56419"] {
+        for port in ["56504", "56505", "56506", "56510", "56511", "56512", "56513", "56414", "56419"] {
             let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/postgres", "", "", "", "")
             defer bloodql.db.Engines.close(s)
             runs(s, ["drop schema if exists alter_test cascade", "create schema alter_test", "create table alter_test.t (id int primary key, name text not null, size int, old text)", "insert into alter_test.t values (1, 'x', 5, 'o')"])
@@ -94,7 +94,7 @@ test "ALTER-02 changes everything about a Postgres table in one go, or nothing" 
 @tag("lab")
 test "ALTER-03 changes everything about a MySQL table, and keeps what was not asked about" {
     provide { bloodql.db.Engines } {
-        for port in ["56480", "56484", "56490"] {
+        for port in ["56480", "56484", "56490", "56306", "56311", "56314", "56318", "56331"] {
             let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
             defer bloodql.db.Engines.close(s)
             runs(s, ["drop database if exists alter_test", "create database alter_test", "create table alter_test.t (id int primary key, name varchar(20) character set latin1 collate latin1_bin not null comment 'who', size int, old text)", "insert into alter_test.t values (1, 'x', 5, 'o')"])
@@ -103,10 +103,52 @@ test "ALTER-03 changes everything about a MySQL table, and keeps what was not as
             bloodql.db.Engines.free(r.handle)
             assert applies(s, .MySql, everything("alter_test", script, .MySql)) == ""
             assert all_of(s, "select * from alter_test.t") == "1|x|5|7"
-            assert all_of(s, "select column_name, column_type, is_nullable, column_default, column_comment, collation_name from information_schema.columns where table_schema = 'alter_test' order by ordinal_position") == "id|int|NO|null||null\ntitle|varchar(20)|NO|a; b, (c|who|latin1_bin\nsize|bigint|NO|null|in cm|null\nex`tra|int|NO|7|it's new|null"
+            assert all_of(s, "select column_name, column_type, is_nullable, column_default, column_comment, collation_name from information_schema.columns where table_schema = 'alter_test' order by ordinal_position") == if bloodql.catalog.maria(bloodql.lab_server(port)) { "id|int(11)|NO|null||null\ntitle|varchar(20)|NO|'a; b, (c'|who|latin1_bin\nsize|bigint(20)|NO|null|in cm|null\nex`tra|int(11)|NO|7|it's new|null" } else { "id|int|NO|null||null\ntitle|varchar(20)|NO|a; b, (c|who|latin1_bin\nsize|bigint|NO|null|in cm|null\nex`tra|int|NO|7|it's new|null" }
             assert all_of(s, "select column_name from information_schema.statistics where table_schema = 'alter_test' and index_name = 'by_title'") == "title"
             assert applies(s, .MySql, [make("alter_test", script, .DropIndex, "by_title", "", false), make("alter_test", script, .EmptyTable, "", "", false)]) == ""
             assert all_of(s, "select count(*) from alter_test.t") == "0"
+            if bloodql.catalog.maria(bloodql.lab_server(port)) {
+                // The same on a table that keeps its history, where everything goes through as well and the old rows stay.
+                runs(s, ["create table alter_test.h (id int primary key, name varchar(20) character set latin1 collate latin1_bin not null comment 'who', size int, old text) with system versioning", "insert into alter_test.h values (1, 'x', 5, 'o')", "update alter_test.h set size = 6"])
+                let kept = did(s, .Read, [bloodql.db.Statement.of("show create table alter_test.h")])
+                let whole = bloodql.db.cell(kept.handle, 0, 1) ?? ""
+                bloodql.db.Engines.free(kept.handle)
+                let every: Vec<Change> = []
+                for one in everything("alter_test", whole, .MySql) { let c = one.clone(); c.table = "h"; every.push(move c) }
+                assert applies(s, .MySql, every) == ""
+                assert all_of(s, "select * from alter_test.h") == "1|x|6|7"
+                assert all_of(s, "select count(*) from alter_test.h for system_time all") == "2"
+                let empty = make("alter_test", whole, .EmptyTable, "", "", false)
+                empty.table = "h"
+                assert applies(s, .MySql, [move empty]) == ""
+                // What only MariaDB writes behind a column stays there.
+                runs(s, ["create table alter_test.own (id int primary key, info json default '{}', quiet text without system versioning, small text compressed) with system versioning", "insert into alter_test.own values (1, '[1]', 'q', 's')"])
+                let mine = did(s, .Read, [bloodql.db.Statement.of("show create table alter_test.own")])
+                let own = bloodql.db.cell(mine.handle, 0, 1) ?? ""
+                bloodql.db.Engines.free(mine.handle)
+                let wants: Vec<Change> = []
+                for column in ["info", "quiet", "small"] {
+                    for (what, to, on) in [(What.Required, "", true), (What.Default, "'7'", false), (What.Note, "it's", false)] {
+                        let one = make("alter_test", own, what, column, to, on)
+                        one.table = "own"
+                        wants.push(move one)
+                    }
+                }
+                assert applies(s, .MySql, wants) == ""
+                assert all_of(s, "select column_name, is_nullable, column_default, column_comment, extra from information_schema.columns where table_schema = 'alter_test' and table_name = 'own' order by ordinal_position") == "id|NO|null||\ninfo|NO|'7'|it's|\nquiet|NO|'7'|it's|WITHOUT SYSTEM VERSIONING\nsmall|NO|'7'|it's|"
+                assert std.text.contains(all_of(s, "select column_type from information_schema.columns where table_schema = 'alter_test' and table_name = 'own' and column_name = 'small'"), "COMPRESSED")
+                assert all_of(s, "select count(*) from information_schema.check_constraints where constraint_schema = 'alter_test' and table_name = 'own'") == "1"
+                assert all_of(s, "select * from alter_test.own") == "1|[1]|q|s"
+                // A period stands among the rules, and goes like one.
+                runs(s, ["create table alter_test.stays (room int, came date not null, went date not null, period for `the stay` (came, went), check (room > 0))"])
+                let stays = did(s, .Read, [bloodql.db.Statement.of("show create table alter_test.stays")])
+                let gone = make("alter_test", bloodql.db.cell(stays.handle, 0, 1) ?? "", .DropRule, "the stay", "", false)
+                bloodql.db.Engines.free(stays.handle)
+                gone.table = "stays"
+                assert applies(s, .MySql, [move gone]) == ""
+                assert all_of(s, "select constraint_name from information_schema.table_constraints where table_schema = 'alter_test' and table_name = 'stays'") == "CONSTRAINT_1"
+                assert all_of(s, "select count(*) from alter_test.h") == "0" && all_of(s, "select count(*) from alter_test.h for system_time all") == "2"
+            }
             runs(s, ["drop database alter_test"])
         }
     }
@@ -115,12 +157,13 @@ test "ALTER-03 changes everything about a MySQL table, and keeps what was not as
 @tag("lab")
 test "MY-05 says rightly how MySQL makes every change to a table" {
     provide { bloodql.db.Engines } {
-        for port in ["56480", "56484", "56490"] {
+        for port in ["56480", "56484", "56490", "56306", "56311", "56314", "56318", "56331"] {
             let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
             defer bloodql.db.Engines.close(s)
             runs(s, ["drop database if exists pace_test", "create database pace_test", "create table pace_test.other (id int primary key)", "insert into pace_test.other values (1)"])
             let wrong = ""
-            for (tail, pick) in [("", 0u64), (" row_format=compressed", 1u64), (" engine=myisam", 0u64)] {
+            for (tail, pick) in [("", 0u64), (" row_format=compressed", 1u64), (" engine=myisam", 0u64), (" with system versioning", 0u64)] {
+                if tail == " with system versioning" && !bloodql.catalog.maria(bloodql.lab_server(port)) { continue }
                 // The kind and name of each change, what the column is and what it becomes.
                 for (what, name, kind, to, fewer) in [
                     (What.Kind, "a", "int", "bigint", 0u64)
@@ -162,13 +205,15 @@ test "MY-05 says rightly how MySQL makes every change to a table" {
                     for (how, lock, pace) in [("instant", "default", Pace.Now), ("inplace", "none", Pace.Aside)] {
                         if found != .Copy || what == .AddIndex && how == "instant" || what == .DropIndex && how == "instant" { continue }
                         let more = if what == .AddIndex || what == .DropIndex { " algorithm=$how lock=$lock" } else { ", algorithm=$how, lock=$lock" }
-                        let tried = did(s, .Plain, [bloodql.db.Statement.of("${p.work[0].sql}$more")])
+                        // MariaDB takes these words for a dropped index only when the table is altered.
+                        let whole = if what == .DropIndex && bloodql.catalog.maria(bloodql.lab_server(port)) { "alter table pace_test.t drop index old, algorithm=$how, lock=$lock" } else { "${p.work[0].sql}$more" }
+                        let tried = did(s, .Plain, [bloodql.db.Statement.of(whole)])
                         if tried.failure.message == "" { found = pace }
                         bloodql.db.Engines.free(tried.handle)
                     }
                     // Dropping an index only forgets it, though the server calls that in place.
                     if what == .DropIndex && found == .Aside { found = .Now }
-                    let said = c.pace()
+                    let said = c.pace(bloodql.lab_server(port))
                     if said == .Unsure && found != .Now || said == .Unsure && what == .AddColumn { continue }
                     if said != found { wrong.push("$port$tail $name $kind $to said $said is $found\n") }
                 }
@@ -182,7 +227,7 @@ test "MY-05 says rightly how MySQL makes every change to a table" {
 @tag("lab")
 test "MY-06 a MySQL table that cannot take changes back is known by its storage" {
     provide { bloodql.db.Engines } {
-        for port in ["56480", "56484", "56490"] {
+        for port in ["56480", "56484", "56490", "56306", "56311", "56314", "56318", "56331"] {
             let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
             defer bloodql.db.Engines.close(s)
             runs(s, ["drop database if exists undo_test", "create database undo_test", "create table undo_test.old (id int primary key, v varchar(9)) engine=myisam", "create table undo_test.new (id int primary key, v varchar(9))"])
@@ -263,8 +308,8 @@ priv fn rule(schema: str, script: str, kind: str, name: str, columns: [str], to:
 test "ALTER-07 adds keys, checks and links on every engine, and an index without blocking" {
     provide { bloodql.db.Engines } {
         for (kind, target) in [
-            (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/postgres"),
-            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='' user='root' sslmode='disable'"),
+            (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56504/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56506/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56510/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56512/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/postgres"),
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56306' dbname='' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56331' dbname='' user='root' sslmode='disable'"),
             (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56424' dbname='default' user='default' sslmode='disable'"), (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='default' user='default' sslmode='disable'"),
             (bloodql.db.Kind.Sqlite, "file:rules?mode=memory&cache=shared")
         ] {

@@ -114,8 +114,8 @@ test "CHECK-04 the databases agree with every mark, in right queries and in mist
         let lite: Vec<str> = ["select rowid, id from orders limit 1", "select strftime('%Y', created_at) y from orders group by y", "update orders set total = 1 where id = 3", "update or ignore orders set total = 1", "delete from orders where id = 0", "insert or replace into coupons (code, percent) values ('a', 1)", "select \"id\" from \"orders\"", "select main.orders.id, orders.total from main.orders", "select name from sqlite_master", "select group_concat(name, ',') from customers where name glob 'a*'", "insert into coupons (code) values ('b') on conflict (code) do nothing", "select [id] from [orders]"]
         let all_bad: Vec<str> = []
         for (kind, target, password) in [
-            (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=shop", "lab-only"),
-            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='reader' sslmode='require'", "lab-reader"),
+            (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56504 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56506 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56510 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56512 user=postgres dbname=shop", "lab-only"),
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56306' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56331' dbname='shop' user='reader' sslmode='require'", "lab-reader"),
             (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='reader' sslmode='disable'", "lab-reader"), (bloodql.db.Kind.Sqlite, file, ""),
         ] {
             let session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
@@ -141,7 +141,7 @@ test "CHECK-04 the databases agree with every mark, in right queries and in mist
             let (right, caught, missed) = (0u64, 0u64, 0u64)
             let group = both.clone()
             for one in match kind { .Postgres => pg, .MySql => my, .ClickHouse => ch, _ => lite } { group.push(one.clone()) }
-            for sql in group { let first = true; for one in wrong_ones(sql, kind) {
+            for sql in group { if std.text.contains(target, "56504") && (std.text.contains(sql, "on conflict") || std.text.contains(sql, "skip locked")) { continue }; if std.text.contains(target, "56306") && std.text.contains(sql, " -> ") { continue }; let first = true; for one in wrong_ones(sql, kind) {
                 let _ = bloodql.db.run(session, 2, .Read, 5, [bloodql.db.Statement.of("${if kind == .Sqlite { "explain query plan " } else if kind == .MySql && !std.text.starts_with(one, "with") { "" } else { "explain " }}$one")])
                 let r = bloodql.db.wait()
                 bloodql.db.Engines.free(r.handle)
@@ -159,4 +159,67 @@ test "CHECK-04 the databases agree with every mark, in right queries and in mist
         }
         for one in all_bad { assert one == "" }
     }
+}
+
+@tag("lab")
+test "MARIA-18 the editor marks nothing in SQL that MariaDB runs" {
+    let wrong = ""
+    provide { bloodql.db.Engines } {
+        for port in ["56306", "56331"] {
+            let session = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(session)
+            let _ = bloodql.db.run(session, 1, .Read, 100_000, [bloodql.diagram.statement(.MySql)])
+            let map = bloodql.db.wait()
+            let d = bloodql.diagram.read(map.handle, map.rows)
+            bloodql.db.Engines.free(map.handle)
+            let _ = bloodql.db.run(session, 1, .Read, 100_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.MySql))])
+            let list = bloodql.db.wait()
+            let has = bloodql.catalog.contents(list.handle, list.rows)
+            bloodql.db.Engines.free(list.handle)
+            for sql in [
+                "select *, row_start, row_end from objects.prices for system_time all order by row_start desc limit 5"
+                "select id, price from objects.prices for system_time as of (now() - interval 1 day) limit 5"
+                "select p.id, p.row_end from objects.prices for system_time between '2020-01-01' and now() as p"
+                "select p.id from objects.prices for system_time from '2020-01-01' to '2030-01-01' p"
+                "delete from orders where id = 0 returning id, total"
+                "insert into coupons (code, percent) values ('zz', 1) returning code, percent * 2 as twice"
+                "replace into coupons (code, percent) values ('zz', 1) returning code"
+                "select id from orders limit rows examined 1000"
+                "select id from orders order by id offset 1 rows fetch first 2 rows only"
+                "select total from orders order by total fetch first 2 rows with ties"
+                "select percentile_cont(0.5) within group (order by total) over (partition by status) from orders limit 1"
+                "select median(total) over (partition by status) as middle from orders limit 1"
+                "select id from orders except select id from orders where total > 5 limit 1"
+                "(select id from orders limit 1) intersect all (select id from orders limit 1)"
+                "set statement max_statement_time = 5 for select id from orders limit 1"
+                "select j.a from json_table('[{\"a\": 1}]', '$$[*]' columns (a int path '$$.a', n for ordinality)) j"
+                "with recursive t (n) as (select 1 union select mod(n + 1, 3) from t) cycle n restrict select n from t"
+                "values (1, 2), (3, 4)"
+                "select nextval(objects.tickets)"
+                "select next value for objects.tickets"
+                "select previous value for objects.tickets"
+                "select group_concat(distinct name order by id separator ';' limit 2) from customers"
+                "update orders set total = total where id = 0 order by id limit 1"
+                "select id from orders force index (primary) where id > 3 limit 1"
+                "select straight_join o.id from orders o join customers c on c.id = o.customer_id limit 1"
+                "select o.id from orders o natural join (select 1 as id) x"
+                "select sql_calc_found_rows id from orders limit 1"
+                "select id into @one from orders limit 1"
+                "select json_value('{\"a\": 1}', '$$.a') as a, json_query('{\"a\": {}}', '$$.a') as b"
+                "select cast(id as char character set utf8mb4) collate utf8mb4_bin as t from orders limit 1"
+                "analyze format=json select id from orders where id = 1"
+                "select id from orders where (id, total) in (select id, total from orders) limit 1"
+                "select count(*) filter_, date_format(created_at, '%Y') as y from orders group by y with rollup"
+            ] {
+                let _ = bloodql.db.run(session, 2, .Hand, 5, [bloodql.db.Statement.of(sql)])
+                let r = bloodql.db.wait()
+                if r.failure.message != "" { wrong = "$wrong\n$port $sql did not run, ${r.failure.message}" }
+                let _ = bloodql.db.run(session, 3, .Hand, 5, [bloodql.db.Statement.of("rollback")])
+                bloodql.db.Engines.free(bloodql.db.wait().handle)
+                bloodql.db.Engines.free(r.handle)
+                for m in names(.MySql, sql, sql, d, has) { wrong = "$wrong\n$port $sql | ${sql[m.from..m.to]} | ${m.said}" }
+            }
+        }
+    }
+    assert wrong == ""
 }

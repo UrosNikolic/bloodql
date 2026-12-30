@@ -1,0 +1,230 @@
+/// The plans of MariaDB, which are JSON of its own shape. The steps get the names they have on MySQL, so the advice reads both.
+namespace bloodql.explain
+
+/// What stands for a table that the statement reads. Before version 11 they follow each other without a list around them.
+priv const MARIA_READS: [str; 4] = ["table", "block-nl-join", "duplicates_removal", "range-checked-for-each-record"]
+/// What is said in the step already, or that says nothing to a person.
+priv const MARIA_KNOWN: [str; 34] = ["table_name", "access_type", "possible_keys", "key", "key_length", "used_key_parts", "ref", "loops", "r_loops", "rows", "r_rows", "cost", "r_table_time_ms", "r_other_time_ms", "r_total_time_ms", "filtered", "r_filtered", "r_total_filtered", "attached_condition", "using_index", "materialized", "update", "delete", "insert", "message", "sort_key", "r_output_rows", "r_unpack_time_ms", "r_effective_rows", "join_type", "state", "select_id", "buffer_type", "r_limit"]
+
+priv fn maria_number(c: std.json.Cursor, name: str) -> Option<f64> { match (try c.opt_f64(name)).ok() { .Some(n) => n, .None => .None } }
+
+priv fn maria_words(c: std.json.Cursor, name: str) -> str { maria_said(c, name) catch { _ => "" } }
+
+priv fn maria_said(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } { if c.opt_field(name)? is .Some(one) { said_of(one)? } else { "" } }
+
+priv fn maria(mut p: Plan, text: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let top = std.json.Cursor.new(bytes)
+    if top.opt_field("query_optimization")? is .Some(one) { p.planning = maria_number(one, "r_total_time_ms") }
+    let block = top.field("query_block")?
+    p.total = maria_number(block, "r_total_time_ms")
+    // Only a statement that ran has these.
+    p.measured = std.text.contains(text, "\"r_loops\"") || p.total is .Some(_)
+    maria_block(mut p, block, 0)?
+}
+
+/// Everything inside of a block, which is the whole statement, a query in it, or a step around others.
+priv fn maria_block(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let reads = 0u64
+    let i = c.clone()
+    while i.next_field()? is .Some(f) { let key = f.key_str()?; for one in MARIA_READS { if key == one { reads += 1 } } }
+    let inside = depth
+    if reads > 1 { p.steps.push(Step { depth, name: "Nested loop join" }); inside = depth + 1 }
+    let k = c.clone()
+    while k.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        match key {
+            "table" => maria_table(mut p, f.value, inside)?
+            "nested_loop" => {
+                let count = 0u64
+                let n = f.value.clone()
+                while n.next_elem()? is .Some(_) { count += 1 }
+                if count > 1 { p.steps.push(Step { depth: inside, name: "Nested loop join" }) }
+                let m = f.value.clone()
+                while m.next_elem()? is .Some(one) { maria_block(mut p, one, if count > 1 { inside + 1 } else { inside })? }
+            }
+            "block-nl-join" => maria_join(mut p, f.value, inside)?
+            "filesort" => maria_around(mut p, f.value, "Sort", maria_words(f.value, "sort_key"), inside)?
+            "read_sorted_file" => maria_around(mut p, f.value, "Read the sorted rows", "", inside)?
+            "temporary_table" => maria_around(mut p, f.value, "Temporary table", "", inside)?
+            "duplicates_removal" => maria_around(mut p, f.value, "Remove duplicates", "", inside)?
+            "range-checked-for-each-record" => maria_around(mut p, f.value, "Choose an index for every row", maria_words(f.value, "keys"), inside)?
+            "window_functions_computation" => {
+                p.steps.push(Step { depth: inside, name: "Window" })
+                if f.value.opt_field("sorts")? is .Some(sorts) {
+                    // One alone has no list around it before version 11.
+                    if sorts.kind()? == .Array { let m = sorts.clone(); while m.next_elem()? is .Some(one) { maria_block(mut p, one, inside + 1)? } } else { maria_block(mut p, sorts, inside + 1)? }
+                }
+                maria_block(mut p, f.value, inside + 1)?
+            }
+            "union_result" | "recursive_union" | "unit_result" | "except_result" | "intersect_result" => {
+                let at = p.steps.len()
+                let name = match key { "union_result" => "Union", "recursive_union" => "Recursive union", "except_result" => "Except", "intersect_result" => "Intersect", _ => "Several queries together" }
+                p.steps.push(Step { depth: inside, name: name.clone(), rows: maria_all(f.value, "r_rows", "r_loops") })
+                if f.value.opt_field("query_specifications")? is .Some(list) { let m = list.clone(); while m.next_elem()? is .Some(one) { maria_block(mut p, one, inside + 1)? } }
+                // Where it only holds the others, it ran as long as they did.
+                if p.measured && at < p.steps.len() { p.steps[at].ms = .Some(maria_below(p, at)) }
+            }
+            // The outermost one was opened by whoever came here.
+            "query_block" => maria_block(mut p, f.value, inside)?
+            "subqueries" => { let m = f.value.clone(); while m.next_elem()? is .Some(one) { maria_inner(mut p, one, inside)? } }
+            // It stands beside the step whose rows it chooses from.
+            "having_condition" => { p.steps.push(Step { depth: inside, name: "Filter of the groups", about: bare_condition(said_of(f.value)?) }); inside += 1 }
+            _ => ()
+        }
+    }
+}
+
+/// All rows of all runs, where MariaDB says how many there were in one.
+priv fn maria_all(c: std.json.Cursor, rows: str, loops: str) -> Option<f64> { match maria_number(c, rows) { .Some(n) => .Some(n * (maria_number(c, loops) ?? 1.0)), .None => .None } }
+
+/// The time of everything right below a step.
+priv fn maria_below(p: Plan, at: u64) -> f64 {
+    let sum = 0.0f64
+    let k = at + 1
+    while k < p.steps.len() && p.steps[k].depth > p.steps[at].depth { if p.steps[k].depth == p.steps[at].depth + 1 { sum += taken(p, k) }; k += 1 }
+    sum
+}
+
+/// A step with others inside of it. MariaDB tells the time of the step without theirs.
+priv fn maria_around(mut p: Plan, c: std.json.Cursor, name: str, about: str, depth: u64) fails { std.json.Bad } {
+    let loops = maria_number(c, "r_loops") ?? 1.0
+    let level = depth
+    let rows: Option<f64> = match maria_number(c, "r_output_rows") { .Some(n) => .Some(n * std.f64.max(loops, 1.0)), .None => maria_all(c, "r_rows", "r_loops") }
+    // A limit is only told by the sort below it, which takes one more to know that there are more.
+    if maria_number(c, "r_limit") is .Some(most) {
+        if rows is .Some(n) { if n > most * loops { rows = .Some(most * loops) } }
+        p.steps.push(Step { depth, name: "Limit", about: "${most.to_u64()} rows", loops, rows })
+        level += 1
+    }
+    let at = p.steps.len()
+    p.steps.push(Step { depth: level, name: name.clone(), about: about.clone(), loops, rows, notes: maria_notes(c)? })
+    maria_block(mut p, c, level + 1)?
+    if p.measured {
+        let own = maria_number(c, "r_total_time_ms")
+        // A sort that reads a table itself counts that as well, and one of a finished temporary table does not.
+        if c.opt_field("table")? is .Some(_) { if own is .Some(ms) { own = .Some(std.f64.max(ms - maria_below(p, at), 0.0)) } }
+        if own is .Some(ms) { p.steps[at].own = .Some(ms) }
+        p.steps[at].ms = .Some((own ?? 0.0) + maria_below(p, at))
+        if level > depth { p.steps[at - 1].ms = p.steps[at].ms }
+    }
+}
+
+/// A query inside of another. It counts as one of its own for every row when it ran more often than that other.
+priv fn maria_inner(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    for word in ["subquery_cache", "expression_cache"] { if c.opt_field(word)? is .Some(one) { maria_inside(mut p, one, true, depth)?; return } }
+    maria_inside(mut p, c, false, depth)?
+}
+
+priv fn maria_inside(mut p: Plan, inner: std.json.Cursor, cached: bool, depth: u64) fails { std.json.Bad } {
+    let .Some(block) = inner.opt_field("query_block")? else { return }
+    let at = p.steps.len()
+    let loops = maria_number(block, "r_loops")
+    let number = maria_words(block, "select_id")
+    let s = Step { depth, name: "Subquery", about: "#$number${if cached || (loops ?? 1.0) > 1.0 { ", dependent" } else { "" }}", loops: loops ?? 1.0 }
+    if cached { if maria_number(inner, "r_hit_ratio") is .Some(ratio) { s.notes.push(("Answers remembered", "${ratio.to_u64()}%")) } }
+    p.steps.push(move s)
+    maria_block(mut p, block, depth + 1)?
+    if p.measured {
+        // One that turned into a lookup has no time of its own, and what is inside knows how often it ran.
+        if loops is .None && at + 1 < p.steps.len() { p.steps[at].loops = p.steps[at + 1].loops }
+        if maria_number(block, "r_total_time_ms") is .Some(ms) { p.steps[at].ms = .Some(ms) } else { p.steps[at].ms = .Some(maria_below(p, at)) }
+    }
+}
+
+/// Rows of one table against those that were gathered before.
+priv fn maria_join(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let at = p.steps.len()
+    let how = maria_words(c, "join_type")
+    let s = Step { depth, name: if std.text.contains(how, "H") { "Hash join" } else { "Block nested loop join" }, about: bare_condition(maria_words(c, "attached_condition")), notes: maria_notes(c)? }
+    let tried: Option<f64> = match maria_number(c, "r_effective_rows") { .Some(n) => .Some(n * (maria_number(c, "r_loops") ?? 0.0)), .None => .None }
+    if tried is .Some(n) { s.rows = .Some(n * (maria_number(c, "r_filtered") ?? 100.0) / 100.0) }
+    p.steps.push(move s)
+    maria_block(mut p, c, depth + 1)?
+    if p.measured {
+        let own = (maria_number(c, "r_other_time_ms") ?? 0.0) + (maria_number(c, "r_unpack_time_ms") ?? 0.0)
+        p.steps[at].own = .Some(own)
+        p.steps[at].ms = .Some(own + maria_below(p, at))
+    }
+}
+
+priv fn maria_table(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let said = maria_words(c, "message")
+    let table = maria_words(c, "table_name")
+    if said != "" && table == "" { p.steps.push(Step { depth, name: said }); return }
+    let (key, condition) = (maria_words(c, "key"), bare_condition(maria_words(c, "attached_condition")))
+    let covers = maria_words(c, "using_index") != ""
+    let how = match maria_words(c, "access_type") {
+        "ALL" => "Table scan"
+        "index" => if covers { "Covering index scan" } else { "Index scan" }
+        "range" => if covers { "Covering index range scan" } else { "Index range scan" }
+        "ref" | "ref_or_null" | "index_subquery" => if covers { "Covering index lookup" } else { "Index lookup" }
+        "eq_ref" | "unique_subquery" | "const" | "system" => "Single-row index lookup"
+        "fulltext" => "Full-text index search"
+        "hash_ALL" | "hash_index" | "hash_range" => "Table scan"
+        "index_merge" => "Index merge"
+        "" => "Read"
+        other => other
+    }
+    let loops = maria_number(c, "r_loops") ?? 1.0
+    let (rows, scan, other) = (maria_all(c, "r_rows", "r_loops"), maria_number(c, "r_table_time_ms") ?? 0.0, maria_number(c, "r_other_time_ms") ?? 0.0)
+    let guess: Option<f64> = match maria_number(c, "rows") { .Some(n) => .Some(n * std.f64.max(loops, 1.0)), .None => .None }
+    let level = depth
+    for (word, name) in [("update", "Update"), ("delete", "Delete"), ("insert", "Insert")] { if maria_words(c, word) != "" { p.steps.push(Step { depth: level, name: name.clone(), about: table.clone() }); level += 1 } }
+    let filter = Option<u64>.None
+    if condition != "" {
+        filter = .Some(p.steps.len())
+        let kept: Option<f64> = match rows { .Some(n) => .Some(n * (maria_number(c, "r_filtered") ?? 100.0) / 100.0), .None => .None }
+        let wanted: Option<f64> = match guess { .Some(n) => .Some(n * (maria_number(c, "filtered") ?? 100.0) / 100.0), .None => .None }
+        p.steps.push(Step { depth: level, name: "Filter", about: condition, loops, rows: kept, guess: wanted, cost: maria_number(c, "cost") })
+        level += 1
+    }
+    let own = std.text.starts_with(table, "<")
+    let about = if own { "the result below" } else { table.clone() }
+    if key != "" && !own { about.push(" using $key") }
+    let (parts, ref) = (maria_words(c, "used_key_parts"), maria_words(c, "ref"))
+    if parts != "" && !own { about.push(if ref == "" { " ($parts)" } else { " ($parts = $ref)" }) }
+    let at = p.steps.len()
+    let s = Step { depth: level, name: how.clone(), about: move about, table: if own { "" } else { table.clone() }, index: if own { "" } else { key.clone() }, loops, rows, guess, cost: maria_number(c, "cost"), notes: maria_notes(c)? }
+    if p.measured && loops == 0.0 && scan == 0.0 { s.notes.push(("Never ran", "")) }
+    if p.measured { s.own = .Some(scan); s.ms = .Some(scan) }
+    p.steps.push(move s)
+    if c.opt_field("materialized")? is .Some(inner) {
+        maria_block(mut p, inner, level + 1)?
+        if inner.opt_field("materialization")? is .Some(more) { maria_block(mut p, more, level + 1)? }
+        if p.measured { p.steps[at].ms = .Some(scan + maria_below(p, at)) }
+    }
+    if filter is .Some(i) { if p.measured { p.steps[i].own = .Some(other); p.steps[i].ms = .Some(other + (p.steps[at].ms ?? 0.0)) } }
+}
+
+/// What else is said about a step, in the words of the server without its signs.
+priv fn maria_notes(c: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let i = c.clone()
+    while i.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let known = false
+        for one in MARIA_KNOWN { if one == key { known = true } }
+        for one in MARIA_READS { if one == key { known = true } }
+        if known { continue }
+        if key == "r_engine_stats" {
+            let k = f.value.clone()
+            while k.next_field()? is .Some(more) { let said = said_of(more.value)?; if said != "" && said != "0" { out.push((plain_key(more.key_str()?), move said)) } }
+            continue
+        }
+        if key == "rowid_filter" { if f.value.opt_field("range")? is .Some(range) { out.push(("Skips rows by the index", maria_words(range, "key"))) }; continue }
+        let said = said_of(f.value)?
+        if said == "1" { said = "yes" }
+        if said != "" { out.push((plain_key(key), move said)) }
+    }
+    out
+}
+
+/// A condition without the words that only mean something inside of the server.
+priv fn bare_condition(text: str) -> str { let out = text.clone(); for word in ["trigcond(", "<cache>("] { out = std.text.replace(out, word, "(") }; out }
+
+/// `r_used_priority_queue` as a person would write it.
+priv fn plain_key(key: str) -> str {
+    let k = std.text.replace(if std.text.starts_with(key, "r_") { key[2..key.len()].clone() } else { key.clone() }, "_", " ")
+    if k == "" { "" } else { "${std.text.upper(k[0..1])}${k[1..k.len()]}" }
+}

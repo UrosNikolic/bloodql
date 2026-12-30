@@ -263,9 +263,52 @@ pub fn is_bytes(kind: bloodql.db.Kind, column: str) -> bool {
     }
 }
 
+/// Whether a change has to know the type of a column. PostgreSQL before 12 writes more digits than are shown, so both sides are turned into text the same way.
+pub fn wants_type(kind: bloodql.db.Kind, column: str, server: u64) -> bool { kind == .SqlServer || is_bytes(kind, column) || is_vector(kind, column) || kind == .Postgres && bloodql.catalog.older(server, 120_000) }
+
+/// A value turned into text by the server itself.
+priv fn as_text(kind: bloodql.db.Kind, mark: str, column: str) -> str { if kind == .Postgres && column != "" { "format('%s', $mark::$column)" } else { mark.clone() } }
+
+/// A vector of MySQL 9 or MariaDB, which both take as bytes and each has another function for its text.
+pub fn is_vector(kind: bloodql.db.Kind, column: str) -> bool { kind == .MySql && plain_name(std.text.lower(column)) == "vector" }
+
+/// The four bytes of a small number, the lowest one first.
+priv fn small_bytes(n: f64) -> [u8; 4] {
+    let left = n.to_f32().to_f64()
+    let bits = if left < 0.0 { 0x8000_0000u32 } else { 0u32 }
+    if left < 0.0 { left = 0.0 - left }
+    if left > 0.0 {
+        let power = 127u32
+        while left >= 2.0 { left = left / 2.0; power += 1 }
+        while left < 1.0 && power > 1 { left = left * 2.0; power -= 1 }
+        // The very smallest ones have no one in front.
+        if left < 1.0 { bits += (left * 8_388_608.0).to_u32() } else { bits += power * 8_388_608 + ((left - 1.0) * 8_388_608.0).to_u32() }
+    }
+    [(bits % 256).to_u8(), (bits / 256 % 256).to_u8(), (bits / 65_536 % 256).to_u8(), (bits / 16_777_216).to_u8()]
+}
+
+/// `[1, 0.5]` as bytes, or nothing when it is no list of numbers. Then the server says what is wrong with it.
+priv fn vector_bytes(text: str) -> Option<str> {
+    let whole = std.text.trim(text)
+    if whole.len() < 2 || whole.byte(0) != '[' || whole.byte(whole.len() - 1) != ']' { return .None }
+    let inner = std.text.trim(whole[1..whole.len() - 1])
+    let bytes: Vec<u8> = []
+    if inner != "" {
+        for one in std.text.split(inner, ",") {
+            let digits = std.text.trim(one)
+            for i in 0..digits.len() { let c = digits.byte(i); if !(c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None } }
+            let n = std.num.parse_f64(digits) catch { _ => return .None }
+            if n > 3.4e38 || n < -3.4e38 { return .None }
+            for b in small_bytes(n) { bytes.push(b) }
+        }
+    }
+    .Some("x'${std.enc.hex_str(bytes)}'")
+}
+
 /// Bytes as every database takes them in the text of a statement, or nothing when this is another kind of value.
 /// Only the digits 0 to f ever get into the statement, so nothing in a value can end it.
 pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> Option<str> {
+    if is_vector(kind, column) { return match value { .Some(text) => vector_bytes(text), .None => .Some("null") } }
     if !is_bytes(kind, column) { return .None }
     let .Some(text) = value else { return .Some("null") }
     let marked = std.text.starts_with(text, "0x") || std.text.starts_with(text, "\\x") || std.text.starts_with(text, "x'")
@@ -344,9 +387,11 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         let name = bloodql.catalog.name_in(kind, p.column)
         if e.documents() { sql.push(" and shown($name) is ${if p.old == .Some(UNSET.clone()) { "unset()" } else { place(mut values, kind, p.old) }}"); continue }
         if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
+        // MySQL compares no vectors.
+        if is_vector(kind, p.kind) { if bytes_literal(kind, p.kind, p.old) is .Some(bytes) { sql.push(if p.old is .None { " and $name is null" } else { " and hex($name) <=> hex($bytes)" }); continue } }
         if bytes_literal(kind, p.kind, p.old) is .Some(bytes) { sql.push(" and $name ${match kind { .MySql => "<=>", .Sqlite => "is", .SqlServer => "=", _ => "is not distinct from" }} $bytes"); continue }
         let mark = place(mut values, kind, p.old)
-        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
+        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from ${if p.old is .None { mark.clone() } else { as_text(kind, mark, p.kind) }}" })
     }
 }
 
@@ -437,7 +482,7 @@ priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
     let name = bloodql.catalog.name_in(kind, p.column)
     if value == .Some(UNSET.clone()) { sql.push("shown($name) is unset()"); return }
     if value is .None { sql.push("$name is null"); return }
-    if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push("$name = $bytes"); return }
+    if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push(if is_vector(kind, p.kind) { "hex($name) = hex($bytes)" } else { "$name = $bytes" }); return }
     let mark = place(mut values, kind, value)
     if document { sql.push("(shown($name) is $mark or $name is $mark)"); return }
     sql.push(match kind {
@@ -445,7 +490,7 @@ priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         .Sqlite => "(cast($name as text) is $mark or $name is $mark)"
         .ClickHouse => "toString($name) = $mark"
         .SqlServer => if among(plain_name(std.text.lower(p.kind)), ["text", "ntext", "json", "xml", "vector", "geometry", "geography"]) { sql_server_same(name, mark, p.kind) } else { "$name = ${as_column(kind, mark, p.kind)}" }
-        _ => "case when $name is not null then format('%s', $name) end = $mark"
+        _ => "case when $name is not null then format('%s', $name) end = ${as_text(kind, mark, p.kind)}"
     })
 }
 
@@ -592,7 +637,7 @@ pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     if kind == .MySql {
         let base = plain_name(name)
         if std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary") { return .Some("Binary values cannot be edited yet.") }
-        if among(base, ["bit", "vector", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
+        if among(base, ["bit", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
     }
     if kind == .ClickHouse {
         for part in ["map(", "aggregatefunction(", "variant(", "dynamic", "nested(", "object("] { if std.text.contains(name, part) { return .Some("Values of this type cannot be edited yet.") } }
@@ -634,7 +679,7 @@ priv fn digits(text: str) -> bool {
 }
 
 /// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
-pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
+pub fn wrong(kind: bloodql.db.Kind, column: str, value: str, shorter: bool = false) -> Option<str> {
     let name = if kind == .MySql || kind == .SqlServer { plain_name(std.text.lower(column)) } else if kind == .ClickHouse { std.text.lower(bare(column)) } else { std.text.lower(column) }
     let text = std.text.trim(value)
     if kind == .SqlServer && text == "" {
@@ -651,7 +696,24 @@ pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
         if among(std.text.lower(text), ["t", "f", "true", "false", "yes", "no", "on", "off", "1", "0"]) { return .None }
         return .Some("This column takes true or false.")
     }
+    if (kind == .MySql || kind == .Postgres || kind == .SqlServer) && value != "" && among(plain_name(std.text.lower(column)), ["vector", "halfvec"]) {
+        let .Some(bytes) = vector_bytes(text) else { return .Some("This column takes a list of numbers, such as [0.1, 2, -3].") }
+        let count = (bytes.len() - 3) / 8
+        let wanted = room(column)
+        // MySQL keeps shorter lists too. Everybody else wants exactly so many.
+        if wanted != 0 && (count > wanted || count < wanted && !shorter) { return .Some("This column takes ${if shorter { "at most " } else { "" }}${wanted} numbers, and here ${if count == 1 { "is 1" } else { "are $count" }}.") }
+    }
     .None
+}
+
+/// The number in `vector(4)`, or 0 when it names none.
+priv fn room(column: str) -> u64 {
+    let n = 0u64
+    for i in 0..column.len() {
+        let c = column.byte(i)
+        if c >= '0' && c <= '9' && n < 1_000_000 { n = n * 10 + (c - '0').to_u64() } else if n > 0 { return n }
+    }
+    n
 }
 
 priv fn key(value: str) -> Vec<Part> { [Part { column: "id", old: .Some(value.clone()) }] }
@@ -711,4 +773,13 @@ test "EDIT-19 a row is called by its name where the key says nothing" {
     // The name is only for people. The row is still found by its key.
     e.act = .Remove
     assert e.statement(.Sqlite).values[0] == .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40")
+}
+
+test "EDIT-23 a vector of the wrong length is refused while typing" {
+    for (kind, column) in [(bloodql.db.Kind.MySql, "vector(4)"), (.Postgres, "vector(4)"), (.Postgres, "halfvec(4)"), (.SqlServer, "vector(4)")] {
+        assert wrong(kind, column, "[1, -0.5, 3e2, 4]") is .None && wrong(kind, column, "[1, 2, 3, 4, 5]") == .Some("This column takes 4 numbers, and here are 5.")
+        assert wrong(kind, column, "[1]") == .Some("This column takes 4 numbers, and here is 1.") && wrong(kind, column, "1, 2") == .Some("This column takes a list of numbers, such as [0.1, 2, -3].")
+    }
+    assert wrong(.MySql, "vector(4)", "[1, 2]", true) is .None && wrong(.MySql, "vector(4)", "[1, 2, 3, 4, 5]", true) == .Some("This column takes at most 4 numbers, and here are 5.")
+    assert wrong(.Postgres, "vector", "[1, 2]") is .None && wrong(.ClickHouse, "vector(4)", "x") is .None
 }

@@ -60,7 +60,7 @@ def next_version(source, target, new):
     assert changed == 1
     with open(path, "w") as f:
         f.write(text)
-    env = dict(os.environ, PATH=f"{ROOT}/vendor/blood:{os.environ['PATH']}", BLOOD_CC=f"{ROOT}/vendor/wgpu/bin/clang", BLOODQL_PACK="1")
+    env = dict(os.environ, PATH=f"{ROOT}/vendor/blood:{os.environ['PATH']}", BLOOD_CC=f"{ROOT}/vendor/wgpu/bin/clang", BLOOD_CPU="generic", BLOODQL_PACK="1")
     subprocess.run(["blood", "build", "bloodql.main", "-o", f"{work}/bloodql"], cwd=work, env=env, check=True, capture_output=True)
     shutil.copytree(source, target, symlinks=True)
     shutil.copy2(f"{work}/bloodql", f"{target}/bloodql")

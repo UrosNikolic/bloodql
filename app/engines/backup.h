@@ -10,6 +10,7 @@ typedef struct {
     // Like "18" or "8.4", and in words for a person.
     int major, minor;
     char named[64];
+    bool maria;
     // Lines such as NAME=value for its environment, one after another with a zero behind each and one more at the end.
     Buf env;
     // What it reads as its third file, which is the options file of MySQL or the service file of PostgreSQL, or empty.

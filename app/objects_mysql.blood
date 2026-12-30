@@ -1,16 +1,26 @@
-/// What MySQL holds. Every database on the server is listed the way Postgres schemas are.
+/// What MySQL holds, and MariaDB where it says so. Every database on the server is listed the way Postgres schemas are.
 namespace bloodql.catalog
 
 const MYSQL_OBJECTS: str = r#"
 with everything(space, place, section, form, kind, name, detail, amount, id) as (
     select schema_name, 0, '', '', 'schema', schema_name, '', null, '' from information_schema.schemata
     union all
-    select table_schema, if(table_type = 'VIEW', 2, 1), if(table_type = 'VIEW', 'Views', 'Tables'), if(table_type = 'VIEW', 'v', 't'), if(table_type = 'VIEW', 'view', if(create_options like '%partitioned%', 'partitioned table', 'table')), table_name, '', if(table_type = 'VIEW', null, table_rows), '' from information_schema.tables
+    select table_schema, if(table_type = 'VIEW', 2, 1), if(table_type = 'VIEW', 'Views', 'Tables'), if(table_type = 'VIEW', 'v', 't'), if(table_type = 'VIEW', 'view', if(create_options like '%partitioned%', 'partitioned table', {{maria if(table_type = 'SYSTEM VERSIONED', 'table with history', 'table') {{else}} 'table'}})), table_name, '', if(table_type = 'VIEW', null, table_rows), '' from information_schema.tables {{maria where table_type not in ('SEQUENCE', 'TEMPORARY SEQUENCE')
+    union all select table_schema, 3, 'Sequences', '', 'sequence', table_name, '', null, '' from information_schema.tables where table_type = 'SEQUENCE'}}
     union all
-    select routine_schema, if(routine_type = 'FUNCTION', 3, 4), if(routine_type = 'FUNCTION', 'Functions', 'Procedures'), '', lower(routine_type), routine_name, '', null, '' from information_schema.routines
-    union all select trigger_schema, 5, 'Triggers', '', 'trigger', trigger_name, event_object_table, null, '' from information_schema.triggers
-    union all select event_schema, 6, 'Events', '', 'event', event_name, if(status = 'ENABLED', '', 'off'), null, '' from information_schema.events
-    union all select '', 7, 'Users', '', 'user', user, if(host = '%', '', host), null, host from information_schema.user_attributes where user not like 'mysql.%'
+    select routine_schema, {{maria if(routine_type = 'PACKAGE', 6, if(routine_type = 'FUNCTION', 4, 5)) {{else}} if(routine_type = 'FUNCTION', 4, 5)}}, {{maria if(routine_type = 'PACKAGE', 'Packages', if(routine_type = 'FUNCTION', 'Functions', 'Procedures')) {{else}} if(routine_type = 'FUNCTION', 'Functions', 'Procedures')}}, '', lower(routine_type), routine_name, '', null, '' from information_schema.routines {{maria where routine_type <> 'PACKAGE BODY'}}
+    union all select trigger_schema, 7, 'Triggers', '', 'trigger', trigger_name, event_object_table, null, '' from information_schema.triggers
+    union all select event_schema, 8, 'Events', '', 'event', event_name, if(status = 'ENABLED', '', 'off'), null, '' from information_schema.events
+    -- MariaDB shows its table of users only to those with rights. This one shows everybody at least themselves.
+    union all {{maria select '', 9, 'Users', '', 'user', user, if(host = '%', '', host), null, host from (
+        select substring(grantee, 2, char_length(grantee) - char_length(substring_index(grantee, '''@''', -1)) - 4) as user, trim(trailing '''' from substring_index(grantee, '''@''', -1)) as host
+        from information_schema.user_privileges group by grantee) x where user <> 'mariadb.sys'
+    union all select '', 10, 'Roles', '', 'role', role, '', null, '' from (select role_name as role from information_schema.applicable_roles
+        union select substring(grantee, 2, char_length(grantee) - 5) from information_schema.schema_privileges where grantee like '%''@'''''
+        union select substring(grantee, 2, char_length(grantee) - 5) from information_schema.table_privileges where grantee like '%''@''''') x
+    union all select '', 11, '', '', 'server', cast(10000000 + substring_index(version(), '.', 1) * 10000 + substring_index(substring_index(version(), '.', 2), '.', -1) * 100 as unsigned), '', null, ''
+    {{else}} select '', 11, '', '', 'catalog', concat('mysql ', substring_index(version(), '.', 1)), '', null, ''
+    union all select '', 9, 'Users', '', 'user', user, if(host = '%', '', host), null, host from information_schema.user_attributes where user not like 'mysql.%'}}
 )
 select space, section, form, kind, name, detail, amount, id from everything where space not in ('information_schema', 'mysql', 'performance_schema', 'sys')
 order by space = '', not (space <=> database()), space, place, name, detail
@@ -21,27 +31,28 @@ const MYSQL_RELATION: str = r#"
 with t as (
     select * from information_schema.tables where table_schema = ?1 and table_name = ?2
 ), ix as (
-    select index_name as name, max(non_unique) as many, max(index_type) as type, group_concat(concat(coalesce(column_name, concat('(', expression, ')')), ' ', coalesce(sub_part, ''), ' ', coalesce(collation, ''), ';') order by seq_in_index separator '') as cols
+    select index_name as name, max(non_unique) as many, max(index_type) as type, group_concat(concat({{maria column_name {{else}} coalesce(column_name, concat('(', expression, ')'))}}, ' ', coalesce(sub_part, ''), ' ', coalesce(collation, ''), ';') order by seq_in_index separator '') as cols
     from information_schema.statistics where table_schema = ?1 and table_name = ?2 group by index_name
 ), everything(place, at, section, name, kind, detail, value, note) as (
-    select 1, c.ordinal_position, 'Columns', c.column_name, c.column_type,
+    select 1, c.ordinal_position, 'Columns', c.column_name, {{maria if(c.column_type = 'longtext' and j.constraint_name is not null, 'json', c.column_type) {{else}} c.column_type}},
         concat_ws(', ', if(c.is_nullable = 'NO', 'required', null), if(c.extra like '%auto_increment%', 'numbered', null), if(c.extra like '%STORED GENERATED%', 'computed and stored', if(c.extra like '%VIRTUAL GENERATED%', 'computed', null)), if(c.extra like '%INVISIBLE%', 'hidden', null),
-            if(c.extra like '%on update%', 'renewed on every change', null), if(c.collation_name <> t.table_collation, concat('collation ', c.collation_name), null)),
-        coalesce(nullif(c.generation_expression, ''), c.column_default), c.column_comment
-    from information_schema.columns c join t on true where c.table_schema = ?1 and c.table_name = ?2
+            if(c.extra like '%on update%', 'renewed on every change', null), if(c.collation_name <> t.table_collation {{maria and j.constraint_name is null}}, concat('collation ', c.collation_name), null)),
+        coalesce(nullif(c.generation_expression, ''), {{maria nullif(c.column_default, 'NULL') {{else}} c.column_default}}), c.column_comment
+    from information_schema.columns c join t on true {{maria left join information_schema.check_constraints j on j.constraint_schema = c.table_schema and j.table_name = c.table_name and j.constraint_name = c.column_name and j.check_clause like 'json_valid(%'}} where c.table_schema = ?1 and c.table_name = ?2
     union all
     select 2, if(k.constraint_type = 'PRIMARY KEY', 0, if(k.constraint_type = 'UNIQUE', 1, 2)), 'Keys and rules', if(k.constraint_type = 'PRIMARY KEY', '', k.constraint_name), lower(k.constraint_type),
-        concat_ws(', ', if(r.update_rule not in ('NO ACTION', 'RESTRICT'), concat('on update ', lower(r.update_rule)), null), if(r.delete_rule not in ('NO ACTION', 'RESTRICT'), concat('on delete ', lower(r.delete_rule)), null), if(k.enforced = 'NO', 'not checked', null)),
+        concat_ws(', ', if(r.update_rule not in ('NO ACTION', 'RESTRICT'), concat('on update ', lower(r.update_rule)), null), if(r.delete_rule not in ('NO ACTION', 'RESTRICT'), concat('on delete ', lower(r.delete_rule)), null){{maria {{else}}, if(k.enforced = 'NO', 'not checked', null)}}),
         coalesce(h.check_clause, concat('(', u.own, ')', if(u.target is null, '', concat(' references ', if(u.space = ?1, '', concat(u.space, '.')), u.target, '(', u.theirs, ')')))), null
     from information_schema.table_constraints k
     left join information_schema.referential_constraints r on r.constraint_schema = ?1 and r.table_name = ?2 and r.constraint_name = k.constraint_name
-    left join information_schema.check_constraints h on k.constraint_type = 'CHECK' and h.constraint_schema = ?1 and h.constraint_name = k.constraint_name
+    left join information_schema.check_constraints h on k.constraint_type = 'CHECK' and h.constraint_schema = ?1 and h.constraint_name = k.constraint_name {{maria and h.table_name = ?2}}
     left join (select constraint_name as rule, group_concat(column_name order by ordinal_position separator ', ') as own, max(referenced_table_schema) as space, max(referenced_table_name) as target, group_concat(referenced_column_name order by ordinal_position separator ', ') as theirs
-        from information_schema.key_column_usage where table_schema = ?1 and table_name = ?2 group by constraint_name) u on u.rule = k.constraint_name
-    where k.table_schema = ?1 and k.table_name = ?2
+        from information_schema.key_column_usage where table_schema = ?1 and table_name = ?2 {{maria and (column_name <> 'row_end' or exists (select 1 from information_schema.columns z where z.table_schema = ?1 and z.table_name = ?2 and z.column_name = 'row_end'))}} group by constraint_name) u on u.rule = k.constraint_name
+    where k.table_schema = ?1 and k.table_name = ?2 {{maria and coalesce(h.check_clause, '') not like 'json_valid(%'}} {{maria 11.4 and not (k.constraint_type = 'CHECK' and exists (select 1 from information_schema.periods p where p.table_schema = ?1 and p.table_name = ?2 and p.period = k.constraint_name))}}
+    {{maria 11.4 union all select 2, 3, 'Keys and rules', period, 'period', '', concat('(', start_column_name, ', ', end_column_name, ')'), null from information_schema.periods where table_schema = ?1 and table_name = ?2 and period <> 'SYSTEM_TIME'}}
     union all
-    select 3, 0, 'Indexes', index_name, lower(max(index_type)), concat_ws(', ', if(max(non_unique) = 0, 'unique', null), if(max(is_visible) = 'NO', 'hidden', null)),
-        concat('(', group_concat(coalesce(column_name, concat('(', expression, ')')), if(sub_part is null or index_type = 'SPATIAL', '', concat('(', sub_part, ')')), if(collation = 'D', ' desc', '') order by seq_in_index separator ', '), ')'), max(index_comment)
+    select 3, 0, 'Indexes', index_name, lower(max(index_type)), concat_ws(', ', if(max(non_unique) = 0, 'unique', null), {{maria if(max(ignored) = 'YES', 'ignored', null) {{else}} if(max(is_visible) = 'NO', 'hidden', null)}}),
+        concat('(', group_concat({{maria column_name {{else}} coalesce(column_name, concat('(', expression, ')'))}}, if(sub_part is null or index_type = 'SPATIAL', '', concat('(', sub_part, ')')), if(collation = 'D', ' desc', '') order by seq_in_index separator ', '), ')'), max(index_comment)
     from information_schema.statistics where table_schema = ?1 and table_name = ?2 group by index_name
     union all
     select 3, 1, 'Suggestions', a.name, 'not needed', '', concat(if(a.cols = min(b.cols), 'Does the same as ', 'Starts the same as '), min(b.name), ', which can do its work.'), null
@@ -49,25 +60,26 @@ with t as (
     union all
     select 4, action_order, 'Triggers', trigger_name, '', lower(concat(action_timing, ' ', event_manipulation)), action_statement, null from information_schema.triggers where event_object_schema = ?1 and event_object_table = ?2
     union all
-    select 7, partition_ordinal_position * 1000 + coalesce(subpartition_ordinal_position, 0), 'Partitions', coalesce(subpartition_name, partition_name), lower(partition_method), concat('about ', table_rows, ' rows, ', trim(format_bytes(data_length))), concat(partition_expression, coalesce(concat(if(partition_method like 'RANGE%', ' less than ', ' in '), partition_description), '')), partition_comment
+    select 7, partition_ordinal_position * 1000 + coalesce(subpartition_ordinal_position, 0), 'Partitions', coalesce(subpartition_name, partition_name), lower(partition_method), concat('about ', table_rows, ' rows, ', {{maria if(data_length < 1024, concat(data_length, ' bytes'), concat(round(data_length / pow(1024, least(floor(log2(greatest(data_length, 1)) / 10), 5)), 2), ' ', elt(1 + least(floor(log2(greatest(data_length, 1)) / 10), 5), 'bytes', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'))) {{else}} trim(format_bytes(data_length))}}), concat(partition_expression, coalesce(concat(if(partition_method like 'RANGE%', ' less than ', ' in '), partition_description), '')), partition_comment
     from information_schema.partitions where table_schema = ?1 and table_name = ?2 and partition_name is not null
     union all
-    select 8, 0, 'Access', grantee, '', '', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.table_privileges where table_schema = ?1 and table_name = ?2 group by grantee
+    select 8, 0, 'Access', {{maria replace(grantee, '@''''', '') {{else}} grantee}}, '', '', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.table_privileges where table_schema = ?1 and table_name = ?2 group by grantee
     union all
-    select 8, 1, 'Access', grantee, '', concat('only ', column_name), lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.column_privileges where table_schema = ?1 and table_name = ?2 group by grantee, column_name
+    select 8, 1, 'Access', {{maria replace(grantee, '@''''', '') {{else}} grantee}}, '', concat('only ', column_name), lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.column_privileges where table_schema = ?1 and table_name = ?2 group by grantee, column_name
     union all
-    select 8, 2, 'Access', grantee, '', 'whole database', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.schema_privileges where ?1 like table_schema group by grantee
+    select 8, 2, 'Access', {{maria replace(grantee, '@''''', '') {{else}} grantee}}, '', 'whole database', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.schema_privileges where ?1 like table_schema group by grantee
     union all select 9, 1, 'Storage', 'Engine', '', '', engine, null from t
     union all select 9, 2, 'Storage', 'Undo', '', '', 'This table cannot take changes back once they are made', null from t join information_schema.engines e on e.engine = t.engine and e.transactions <> 'YES'
     union all select 9, 3, 'Storage', 'Row format', '', '', lower(row_format), null from t
-    union all select 9, 4, 'Storage', 'Table size', '', '', trim(format_bytes(data_length)), null from t
-    union all select 9, 5, 'Storage', 'Index size', '', '', trim(format_bytes(index_length)), null from t
-    union all select 9, 6, 'Storage', 'Free space', '', '', trim(format_bytes(data_free)), null from t where data_free > 0
+    union all select 9, 4, 'Storage', 'Table size', '', '', {{maria if(data_length < 1024, concat(data_length, ' bytes'), concat(round(data_length / pow(1024, least(floor(log2(greatest(data_length, 1)) / 10), 5)), 2), ' ', elt(1 + least(floor(log2(greatest(data_length, 1)) / 10), 5), 'bytes', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'))) {{else}} trim(format_bytes(data_length))}}, null from t
+    union all select 9, 5, 'Storage', 'Index size', '', '', {{maria if(index_length < 1024, concat(index_length, ' bytes'), concat(round(index_length / pow(1024, least(floor(log2(greatest(index_length, 1)) / 10), 5)), 2), ' ', elt(1 + least(floor(log2(greatest(index_length, 1)) / 10), 5), 'bytes', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'))) {{else}} trim(format_bytes(index_length))}}, null from t
+    union all select 9, 6, 'Storage', 'Free space', '', '', {{maria if(data_free < 1024, concat(data_free, ' bytes'), concat(round(data_free / pow(1024, least(floor(log2(greatest(data_free, 1)) / 10), 5)), 2), ' ', elt(1 + least(floor(log2(greatest(data_free, 1)) / 10), 5), 'bytes', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'))) {{else}} trim(format_bytes(data_free))}}, null from t where data_free > 0
     union all select 9, 7, 'Storage', 'Next number', '', '', auto_increment, null from t
     union all select 9, 8, 'Storage', 'Collation', '', '', table_collation, null from t
     union all select 9, 9, 'Storage', 'Options', '', '', create_options, null from t
     union all select 9, 10, 'Storage', 'Created', '', '', create_time, null from t
     union all select 9, 11, 'Storage', 'Note', '', '', table_comment, null from t where table_type <> 'VIEW'
+    {{maria union all select 9, 12, 'Storage', 'History', '', '', 'Every change to a row is kept', null from t where table_type = 'SYSTEM VERSIONED'}}
     union all select 9, 12, 'Storage', 'Can be changed through', '', '', if(is_updatable = 'YES', 'yes', 'no'), null from information_schema.views where table_schema = ?1 and table_name = ?2
     union all select 9, 13, 'Storage', 'Runs as', '', '', if(security_type = 'DEFINER', definer, 'whoever reads it'), null from information_schema.views where table_schema = ?1 and table_name = ?2
     union all
@@ -81,6 +93,12 @@ priv fn mysql_other(kind: str) -> str {
     match kind {
         "user" => r#"
 select 'About', 'From', '', '', if(?2 = '%', 'anywhere', ?2), null
+union all select 'Definition', '', '', '', '', null"#
+        "role" => r#"
+select 'Definition', '', '', '', '', null"#
+        "package" => r#"
+select 'About', 'Runs as', '', '', if(security_type = 'DEFINER', definer, 'whoever calls it'), null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = 'PACKAGE'
+union all select 'About', 'Note', '', '', routine_comment, null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = 'PACKAGE' and routine_comment <> ''
 union all select 'Definition', '', '', '', '', null"#
         "trigger" => r#"
 select 'About', 'Table', '', '', event_object_table, null from information_schema.triggers where trigger_schema = ?1 and trigger_name = ?2
@@ -109,6 +127,18 @@ select section, name, kind, detail, value, note from (
 }
 
 priv fn mysql_inside(o: Object) -> bloodql.db.Statement {
+    // A sequence of MariaDB is a table with one row that tells how it counts.
+    if o.kind == "sequence" {
+        let of = o.path(.MySql)
+        return bloodql.db.Statement { sql: "select 'About' as section, 'Next' as name, '' as kind, if(cache_size > 1, 'or a little less, as some are kept ready', '') as detail, next_not_cached_value as value, null as note from $of
+union all select 'About', 'Step', '', '', increment, null from $of
+union all select 'About', 'Range', '', if(cycle_option, 'starts over at the end', ''), concat(minimum_value, ' to ', maximum_value), null from $of
+union all select 'About', 'Starts at', '', '', start_value, null from $of
+union all select 'About', 'Kept ready', '', '', cache_size, null from $of
+union all select 'About', 'Note', '', '', table_comment, null from information_schema.tables where table_schema = ?1 and table_name = ?2 and table_comment <> ''
+union all select 'Definition', '', '', '', '', null", values: [.Some(o.schema.clone()), .Some(o.name.clone())] }
+    }
+    if o.kind == "role" { return bloodql.db.Statement { sql: mysql_other(o.kind), values: [] } }
     if o.kind == "user" { return bloodql.db.Statement { sql: mysql_other(o.kind), values: [.Some(o.name.clone()), .Some(o.id.clone())] } }
     if o.form != .Other { return bloodql.db.Statement { sql: MYSQL_RELATION.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] } }
     let values: Vec<Option<str>> = [.Some(o.schema.clone()), .Some(o.name.clone())]
@@ -120,8 +150,10 @@ priv fn mysql_inside(o: Object) -> bloodql.db.Statement {
 const MYSQL_USE: str = r#"
 with u as (
     select index_name, count_read from performance_schema.table_io_waits_summary_by_index_usage where object_type = 'TABLE' and object_schema = ?1 and object_name = ?2
+    {{maria union all select i.index_name, max(coalesce(s.rows_read, 0)) from information_schema.statistics i left join information_schema.index_statistics s on s.table_schema = i.table_schema and s.table_name = i.table_name and s.index_name = i.index_name
+        where @@userstat and not @@performance_schema and i.table_schema = ?1 and i.table_name = ?2 group by i.index_name}}
 )
-select 'Suggestions' as section, i.index_name as name, 'never used' as kind, '' as detail, concat((select sum(count_read) from u), ' rows were read since ', (select date(now() - interval variable_value second) from performance_schema.global_status where variable_name = 'Uptime'), ', but never through this index.') as value, null as note
+select 'Suggestions' as section, i.index_name as name, 'never used' as kind, '' as detail, convert(concat((select sum(count_read) from u), ' rows were read since ', (select date(now() - interval variable_value second) from {{maria information_schema{{else}} performance_schema}}.global_status where variable_name = 'Uptime'), ', but never through this index.') using utf8mb4) as value, null as note
 from information_schema.statistics i join u on u.index_name = i.index_name and u.count_read = 0
 where i.table_schema = ?1 and i.table_name = ?2 and i.seq_in_index = 1 and i.non_unique = 1 and (select sum(count_read) from u) >= 100
     and not exists (select 1 from information_schema.key_column_usage k where k.table_schema = ?1 and k.table_name = ?2 and k.referenced_table_name is not null and k.column_name = i.column_name)
@@ -131,7 +163,8 @@ order by i.index_name
 /// MySQL gives its scripts only through a statement of their own.
 priv fn mysql_script(o: Object) -> str {
     if o.kind == "user" { return "show grants for ${text_mysql(o.name)}@${text_mysql(o.id)}" }
-    let what = match o.kind { "view" => "view", "function" => "function", "procedure" => "procedure", "trigger" => "trigger", "event" => "event", _ => "table" }
+    if o.kind == "role" { return "show grants for ${name_in(.MySql, o.name)}" }
+    let what = match o.kind { "sequence" => "sequence", "package" => "package", "view" => "view", "function" => "function", "procedure" => "procedure", "trigger" => "trigger", "event" => "event", _ => "table" }
     "show create $what ${o.path(.MySql)}"
 }
 
@@ -139,18 +172,18 @@ priv fn mysql_script(o: Object) -> str {
 priv fn text_mysql(s: str) -> str { if s == "" { return "''" }; bloodql.edits.literal(.MySql, .Some(s.clone())) }
 
 const MYSQL_FIELDS: str = r#"
-select c.column_name, c.column_type, c.is_nullable = 'YES', c.column_key = 'PRI', (select u.referenced_table_name from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null order by u.constraint_name limit 1), '',
+select c.column_name, {{maria if(c.column_type = 'longtext' and j.constraint_name is not null, 'json', c.column_type) {{else}} c.column_type}}, c.is_nullable = 'YES', c.column_key = 'PRI', (select u.referenced_table_name from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null order by u.constraint_name limit 1), '',
     (select e.engine from information_schema.tables t join information_schema.engines e on e.engine = t.engine and e.transactions <> 'YES' where t.table_schema = ?1 and t.table_name = ?2),
     (select u.referenced_table_schema from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null order by u.constraint_name limit 1),
     (select u.referenced_column_name from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null order by u.constraint_name limit 1), null,
-    if(c.generation_expression <> '', 'g', if(c.column_default is not null or c.extra like '%auto_increment%', 'd', '')), null, null,
+    if(c.generation_expression <> '', 'g', if({{maria nullif(c.column_default, 'NULL') {{else}} c.column_default}} is not null or c.extra like '%auto_increment%', 'd', '')), null, null,
     (select group_concat(v.column_name, char(31 using utf8mb4), v.referenced_column_name order by v.ordinal_position separator 0x1e) from information_schema.key_column_usage v where v.table_schema = ?1 and v.table_name = ?2 and v.referenced_table_name is not null
         and v.constraint_name = (select u.constraint_name from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null order by u.constraint_name limit 1) having count(*) > 1)
-from information_schema.columns c where c.table_schema = ?1 and c.table_name = ?2 and c.extra not like '%INVISIBLE%' order by c.ordinal_position
+from information_schema.columns c {{maria left join information_schema.check_constraints j on j.constraint_schema = c.table_schema and j.table_name = c.table_name and j.constraint_name = c.column_name and j.check_clause like 'json_valid(%'}} where c.table_schema = ?1 and c.table_name = ?2 and c.extra not like '%INVISIBLE%' order by c.ordinal_position
 "#
 
 pub const MYSQL_DIAGRAM: str = r#"
-select c.table_schema, c.table_name, c.column_name, c.column_type, c.is_nullable = 'YES', c.column_key = 'PRI', c.column_key = 'UNI', u.referenced_table_schema, u.referenced_table_name, u.referenced_column_name, u.constraint_name, null, null, if(c.extra like '%auto_increment%', null, if(c.extra like '%DEFAULT_GENERATED%', if(c.column_default like 'CURRENT_TIMESTAMP%', c.column_default, concat('(', c.column_default, ')')), if(c.data_type in ('tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'year', 'bit') , c.column_default, quote(c.column_default)))), c.extra like '%auto_increment%', o.delete_rule, o.update_rule
-from information_schema.columns c left join information_schema.key_column_usage u on u.table_schema = c.table_schema and u.table_name = c.table_name and u.column_name = c.column_name and u.referenced_table_name is not null left join information_schema.referential_constraints o on o.constraint_schema = u.constraint_schema and o.constraint_name = u.constraint_name and o.table_name = u.table_name
+select c.table_schema, c.table_name, c.column_name, {{maria if(c.column_type = 'longtext' and j.constraint_name is not null, 'json', c.column_type) {{else}} c.column_type}}, c.is_nullable = 'YES', c.column_key = 'PRI', c.column_key = 'UNI', u.referenced_table_schema, u.referenced_table_name, u.referenced_column_name, u.constraint_name, null, null, {{maria nullif(c.column_default, 'NULL') {{else}} if(c.extra like '%auto_increment%', null, if(c.extra like '%DEFAULT_GENERATED%', if(c.column_default like 'CURRENT_TIMESTAMP%', c.column_default, concat('(', c.column_default, ')')), if(c.data_type in ('tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'decimal', 'float', 'double', 'year', 'bit') , c.column_default, quote(c.column_default))))}}, c.extra like '%auto_increment%', o.delete_rule, o.update_rule
+from information_schema.columns c {{maria join information_schema.tables w on w.table_schema = c.table_schema and w.table_name = c.table_name and w.table_type <> 'SEQUENCE'}} {{maria left join information_schema.check_constraints j on j.constraint_schema = c.table_schema and j.table_name = c.table_name and j.constraint_name = c.column_name and j.check_clause like 'json_valid(%'}} left join information_schema.key_column_usage u on u.table_schema = c.table_schema and u.table_name = c.table_name and u.column_name = c.column_name and u.referenced_table_name is not null left join information_schema.referential_constraints o on o.constraint_schema = u.constraint_schema and o.constraint_name = u.constraint_name and o.table_name = u.table_name
 where c.table_schema not in ('information_schema', 'mysql', 'performance_schema', 'sys') order by not (c.table_schema <=> database()), c.table_schema, c.table_name, c.ordinal_position
 "#

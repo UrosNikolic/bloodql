@@ -75,8 +75,13 @@ def there_and_back(tell, clean, copy, ask):
         tell(a, files.CREATE[a].format(t=f"{T}_back"))
         first, one = copy(a, T, b, f"{T}_there")
         second, two = copy(b, f"{T}_there", a, f"{T}_back")
-        # SQLite keeps a time as text, and the zeros at its end mean nothing.
-        was, now = ([[re.sub(r"(:\d\d\.\d*?)0+$", r"\1", v) if isinstance(v, str) else v for v in r] for r in json.loads(ask(a, f"select * from {t} order by id"))["rows"]] for t in (T, f"{T}_back"))
+        # SQLite keeps a time as text, and the zeros at its end mean nothing. MariaDB keeps JSON the way it was written.
+        def plain(v):
+            if isinstance(v, str) and v.startswith('{"a"'):
+                return json.dumps(json.loads(v))
+            return re.sub(r"(:\d\d\.\d*?)0+$", r"\1", v) if isinstance(v, str) else v
+
+        was, now = ([[plain(v) for v in r] for r in json.loads(ask(a, f"select * from {t} order by id"))["rows"]] for t in (T, f"{T}_back"))
         if not first or not second or was != now or not was:
             wrong[f"{a} and {b}"] = (one, two, [(x, y) for r, q in zip(was, now) for x, y in zip(r, q) if x != y][:4])
         clean(a)

@@ -19,7 +19,7 @@ A new command goes into the first table when it does something. The second table
 | `search_schema` | Search OpenFound Hunt |
 | `find_value` | Sweep |
 | `arrange_columns` `list_formats` `save_format` | Columns ShowAs FormatNew |
-| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField FollowId LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
+| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField FollowId LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain Past |
 | `explain_query` | PlanAdvice TurnPlan CopyPlan CopyWrong TryFix StopTrial OpenFix UseFix CopyFix |
 | `export_rows` | SendOpen SendColumn SendGo Copy CopyNamed CopyAs CopyField CopyRow CopyLines ReadCopy |
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
@@ -92,7 +92,7 @@ A new command goes into the first table when it does something. The second table
 | It watches a table for new rows, which an agent does by running its query again | Vigil |
 | The app does it by itself | Woke Sized Tick Beat WaitStep LockTick BoardTime Changed PayOwed RowsSlow SaveSlow FateAsk ComeBack Nothing ServerTime |
 | Values a person types into the names of their own query, which agents pass as `values` | BlankText BlankWant BlankHow BlankKeep BlankGo |
-| It opens, moves or closes a window | Window ShutWindow |
+| It opens, moves, zooms or closes a window | Window ZoomWindow ShutWindow |
 | It does another command by its shortcut | Chord |
 | The assistant in the window, which is an agent itself | Talk |
 

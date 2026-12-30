@@ -29,6 +29,42 @@ pub struct Change {
     pub script: str = ""
 }
 
+/// Whether a table of SQL Server keeps what its rows were before, going by its script.
+pub fn keeps_past(kind: bloodql.db.Kind, script: str) -> bool { if kind == .SqlServer { std.text.contains(script, "system_versioning = on") } else { kind == .MySql && keeps_history(script) } }
+
+/// Queries for what the rows of a table were before. The columns with the times can have any name, and may be left out of `*`.
+pub fn past_sql(kind: bloodql.db.Kind, path: str, script: str) -> str {
+    let begins = "row_start"
+    let more = ", row_start, row_end"
+    for line in std.text.lines(script) {
+        let low = std.text.lower(line)
+        let start = std.text.contains(low, " as row start")
+        if !start && !std.text.contains(low, " as row end") { continue }
+        let t = bloodql.ddl.token(line, 0)
+        let name = line[t.from..t.to].clone()
+        if start { begins = name.clone(); more = "" }
+        if std.text.contains(low, " invisible") || std.text.contains(low, " hidden") { more.push(", $name") }
+    }
+    if kind == .SqlServer {
+        return "-- Every version of its rows, the newest first\nselect top (100) *$more\nfrom $path for system_time all\norder by $begins desc;\n\n-- The table as it was a day ago\ndeclare @then datetime2 = dateadd(day, -1, sysutcdatetime());\nselect top (100) *\nfrom $path for system_time as of @then;"
+    }
+    "-- Every version of its rows, the newest first\nselect *$more\nfrom $path for system_time all\norder by $begins desc\nlimit 100;\n\n-- The table as it was a day ago\nselect *\nfrom $path for system_time as of (now() - interval 1 day)\nlimit 100;"
+}
+
+/// Whether a table of MariaDB keeps what its rows were before, going by its script.
+pub fn keeps_history(script: str) -> bool {
+    let want = 0u64
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(script, at)
+        if t.to == t.from { return false }
+        let word = std.text.lower(script[t.from..t.to])
+        want = if want == 1 && word == "system" { 2 } else if want == 2 && word == "versioning" { return true } else if word == "with" { 1 } else { 0 }
+        at = t.to
+    }
+    false
+}
+
 /// Everything to run, which change each statement belongs to, and why it cannot be done at all.
 pub struct Plan { pub work: Vec<bloodql.db.Statement> = [], pub of: Vec<u64> = [], pub mode: bloodql.db.Mode = .Whole, pub problem: str = "", pub at: u64 = 0 }
 
@@ -134,10 +170,16 @@ priv fn names(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
 pub enum Pace { Now, Aside, Copy, Unsure }
 
 /// How MySQL makes a change to a table. `MY-05` asks real servers whether this is right.
-pub fn Change.pace(c: Change) -> Pace {
+pub fn Change.pace(c: Change, server: u64 = 0) -> Pace {
     let script = std.text.lower(c.script)
     let pace = c.pace_of_innodb(script)
-    if !std.text.contains(script, "engine=myisam") && !std.text.contains(script, "engine=memory") { return pace }
+    let own = !std.text.contains(script, "engine=myisam") && !std.text.contains(script, "engine=memory") && !std.text.contains(script, "engine=aria")
+    if own && bloodql.catalog.maria(server) && c.what == .Kind {
+        // MariaDB only writes down that a text may be longer, whatever its length was.
+        let (a, b) = (room_of(std.text.lower(c.kind)), room_of(std.text.lower(c.to)))
+        return if a > 0 && b >= a { .Now } else { pace }
+    }
+    if own { return pace }
     // Only InnoDB changes a table that is in use. The others can still write down a new name or default.
     match c.what {
         .AddColumn | .DropColumn | .DropIndex | .DropRule => .Copy
@@ -180,7 +222,7 @@ priv fn room_of(kind: str) -> u64 {
 }
 
 /// What a change makes others wait for, or nothing when it is done at once.
-pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
+pub fn Change.cost(c: Change, kind: bloodql.db.Kind, server: u64 = 0) -> str {
     let t = c.table.clone()
     match kind {
         .Postgres => match c.what {
@@ -191,7 +233,7 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
             _ => ""
         }
         .MySql => {
-            let how = c.pace()
+            let how = c.pace(server)
             let doing = match c.what {
                 .Kind => "Changing the type of ${c.name}"
                 .Required => "Changing whether ${c.name} may be empty"
@@ -304,7 +346,8 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                     _ => "alter table $path drop index $name"
                 })
                 .DropTrigger => out.add(i, match kind { .Postgres => "drop trigger $name on $path", .MySql => "drop trigger ${bloodql.catalog.name_in(kind, c.schema)}.$name", .SqlServer => "drop trigger ${bloodql.catalog.name_in(kind, if c.schema == "" { "dbo" } else { c.schema.clone() })}.$name", _ => "drop trigger $name" })
-                .DropRule => out.add(i, "alter table $path drop constraint $name")
+                // A period of MariaDB is listed among the rules, and goes by a word of its own.
+                .DropRule => out.add(i, if kind == .MySql && std.text.contains(c.script, "PERIOD FOR $name (") { "alter table $path drop period for $name" } else { "alter table $path drop constraint $name" })
                 .DropColumn => out.add(i, "alter table $path drop column $name")
                 .NameColumn => out.add(i, if kind == .SqlServer { sql_server_rename("$path.$name", c.to, "COLUMN") } else { "alter table $path rename column $name to $to" })
                 .AddColumn => {
@@ -313,9 +356,9 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                     if wanted != "" { sql.push(" $wanted") }
                     // Trino wants the default first.
                     if c.default != "" && kind == .Trino { sql.push(" default ${c.default}") }
-                    if c.on && kind != .ClickHouse { sql.push(" not null") }
+                    if c.on && kind != .ClickHouse { sql.push(" not null") } else { sql.push(bloodql.intake.may_lack(kind, c.kind)) }
                     if !c.on && kind == .SqlServer { sql.push(" null") }
-                    if c.default != "" && kind != .Trino { sql.push(" default ${c.default}") }
+                    if c.default != "" && kind != .Trino { sql.push(" default ${bloodql.ddl.start_of(kind, c.kind, c.default)}") }
                     if c.to != "" && (kind == .MySql || kind == .ClickHouse || kind == .Trino) { sql.push(" comment ${note(kind, c.to)}") }
                     out.add(i, sql)
                     if c.to != "" && kind == .Postgres { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
@@ -331,11 +374,17 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                 }
                 .AddRule => out.add(i, "alter table $path add ${rule_text(c, all, kind)}")
                 .NameTable => out.add(i, if kind == .ClickHouse { "rename table $path to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if (kind == .MySql || kind == .Trino) && c.schema != "" { "alter table $path rename to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .SqlServer { sql_server_rename(path, c.to, "OBJECT") } else { "alter table $path rename to $to" })
-                .EmptyTable => out.add(i, if kind == .Sqlite { "delete from $path" } else { "truncate table $path" })
+                .EmptyTable => out.add(i, if kind == .Sqlite || kind == .MySql && keeps_history(c.script) { "delete from $path" } else { "truncate table $path" })
                 .DropTable => out.add(i, "drop table $path")
                 // Written when it was chosen, with everybody and everything in it already in quotes.
                 .Right => out.add(i, c.to)
             }
+        }
+    }
+    // MariaDB refuses to change a table with history until it hears that the old rows may change with it.
+    if kind == .MySql {
+        for k in 0..out.work.len() {
+            if std.text.starts_with(out.work[k].sql, "alter table ") && keeps_history(all[out.of[k]].script) { out.work[k].sql = "set statement system_versioning_alter_history = keep for ${out.work[k].sql}" }
         }
     }
     out

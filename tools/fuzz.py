@@ -30,6 +30,10 @@ SERVERS = {
     "mysql": ("host='127.0.0.1' port='56484' user='root' dbname='shop' sslmode='disable'", "lab-only", (
         "select 1 as a, 'x' as b, null as c, 1.50 as d, date '2026-01-02' as e, now() as f, cast('{\"a\":1}' as json) as g, 1.5e0 as h, x'0102' as i, st_geomfromtext('POINT(1 2)') as j",
         "select * from information_schema.columns limit 30", "select nope")),
+    # The question about vectors goes over a second line, which gets the same broken answer.
+    "mariadb": ("host='127.0.0.1' port='56331' user='edward' dbname='shop' sslmode='disable'", "lab-édward", (
+        "select 1 as a, 'x' as b, null as c, 1.50 as d, now(6) as e, uuid() as f, cast('::1' as inet6) as g, cast('1.2.3.4' as inet4) as h, x'0102' as i, st_geomfromtext('POINT(1 2)') as j, json_object('a', 1) as k",
+        "select * from objects.pictures", "analyze format=json select * from orders where id < 5", "select nope")),
     "clickhouse": ("host='127.0.0.1' port='56426' user='default' sslmode='disable'", "lab-only", (
         "select 1 as a, 'x' as b, null as c, toDecimal64(1.5,2) as d, today() as e, now64(3) as f, [1,2] as g, map('a',1) as h, (1,'x') as i",
         "select number, toString(number) from numbers(50)", "select nope")),

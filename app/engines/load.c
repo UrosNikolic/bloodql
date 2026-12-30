@@ -2,6 +2,7 @@
 // does not fit is found, by the server's own word for it or by halving, and listed with its line.
 #include "load.h"
 #include "cross.h"
+#include "vector.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -416,6 +417,13 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             put(l, at, AS_TEXT, l->space.data, l->space.len);
             return NULL;
         case KIND_NESTED:
+            if (l->engine == 'm') {
+                l->space.len = 0;
+                if (!vector_hex(&l->space, p, n)) return "A vector is a list of numbers, such as [0.1, 0.2].";
+                // ClickHouse has no list that is missing, only one with nothing in it, and a vector always has something.
+                if (l->space.len == 3 && !t->required) put(l, at, AS_NULL, NULL, 0); else put(l, at, AS_NUMBER, l->space.data, l->space.len);
+                return NULL;
+            }
             if ((*p == '[' || (*p == '{' && l->engine == 'c')) && is_json(p, n)) {
                 l->space.len = 0;
                 list_out(&l->space, p, p + n, l->engine == 'c', (Part){ t->type, strlen(t->type) }, 0);

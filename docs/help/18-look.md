@@ -13,7 +13,7 @@ Settings under Look has over 40 themes. Pick three colours and get your own, or 
 
 ## Windows
 
-`{new_window}` opens another one. Pull a query tab out and it gets a window of its own. All of them are back after a restart.
+`{new_window}` opens another one. Pull a query tab out and it gets a window of its own. All of them are back after a restart. A double click on the top bar expands a window, and another brings back its size.
 
 ## Shortcuts
 

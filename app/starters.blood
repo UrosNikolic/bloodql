@@ -137,20 +137,33 @@ priv fn ago(kind: bloodql.db.Kind, from: str, days: u64, convex: bool) -> str {
     }
 }
 
-pub fn health(c: bloodql.connection.Connection) -> str {
-    if c.is_d1() { return HEALTH_D1.clone() }
-    if c.is_convex() { return HEALTH_CONVEX.clone() }
-    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), .Trino => HEALTH_TRINO.clone(), _ => HEALTH_POSTGRES.clone() }
+/// What PostgreSQL called these before version 13. Two of them are only counted since 9.5.
+priv fn counted_as(text: str, server: u64) -> str {
+    if !bloodql.catalog.older(server, 130_000) { return text.clone() }
+    let out = text.clone()
+    if bloodql.catalog.older(server, 90_500) {
+        out = std.text.replace(out, ", round(max_exec_time::numeric, 2) as slowest_ms", "")
+        out = std.text.replace(out, "mean_exec_time", "(total_exec_time / calls)")
+    }
+    std.text.replace(out, "_exec_time", "_time")
 }
 
+pub fn health(c: bloodql.connection.Connection, server: u64 = 0) -> str {
+    if c.is_d1() { return HEALTH_D1.clone() }
+    if c.is_convex() { return HEALTH_CONVEX.clone() }
+    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => if bloodql.catalog.maria(server) { std.text.replace(std.text.replace(HEALTH_MYSQL, "performance_schema.global_status", "information_schema.global_status"), UNUSED_MYSQL, UNUSED_MARIA) } else { HEALTH_MYSQL.clone() }, .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), .Trino => HEALTH_TRINO.clone(), _ => if bloodql.catalog.older(server, 90_600) { std.text.replace(HEALTH_POSTGRES, WAITS_POSTGRES, "select a.pid, ${bloodql.server.HOLDERS} as waits_for, a.usename as user, left(a.query, 120) as query from pg_stat_activity a where a.waiting") } else { HEALTH_POSTGRES.clone() } }
+}
+
+priv const WAITS_POSTGRES: str = "select pid, pg_blocking_pids(pid)::text as waits_for, usename as user, left(query, 120) as query from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0"
+
 /// Nothing for SQLite, which keeps no list of what it ran. Postgres only has one with an extension.
-pub fn slow(kind: bloodql.db.Kind, counted: bool) -> Option<str> {
+pub fn slow(kind: bloodql.db.Kind, counted: bool, server: u64 = 0) -> Option<str> {
     match kind {
         .Sqlite | .SqlServer => .None
-        .MySql => .Some(SLOW_MYSQL.clone())
+        .MySql => .Some(if bloodql.catalog.maria(server) { slow_maria() } else { SLOW_MYSQL.clone() })
         .ClickHouse => .Some(SLOW_CLICKHOUSE.clone())
         .Trino => .Some(SLOW_TRINO.clone())
-        _ => .Some(if counted { "$SLOW_POSTGRES$NOW_POSTGRES" } else { "words \"Run create extension pg_stat_statements to see which queries take the most time.\" size 14 height 48\n\n$NOW_POSTGRES" })
+        _ => .Some(if counted { "${counted_as(SLOW_POSTGRES, server)}$NOW_POSTGRES" } else { "words \"Run create extension pg_stat_statements to see which queries take the most time.\" size 14 height 48\n\n$NOW_POSTGRES" })
     }
 }
 
@@ -298,7 +311,7 @@ number "Longest running" format ms {
 }
 
 bar "Largest tables" width 6 height 300 sideways yes format bytes {
-  sql select table_name as name, data_length + index_length as size from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by 2 desc limit 8
+  sql select table_name as name, data_length + index_length as size from information_schema.tables where table_schema = database() and table_type in ('BASE TABLE', 'SYSTEM VERSIONED') order by 2 desc limit 8
 }
 bar "What connections do" width 6 height 300 sideways yes {
   sql select command as name, count(*) as connections from information_schema.processlist group by 1 order by 2 desc
@@ -311,6 +324,19 @@ table "Indexes nobody used" {
   sql select object_name as table_name, index_name from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by 1, 2 limit 8
 }
 "##
+
+// How often an index was read is counted by MariaDB in one of two ways, and by itself in neither.
+priv const UNUSED_MYSQL: str = "select object_name as table_name, index_name from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by 1, 2 limit 8"
+priv const UNUSED_MARIA: str = "select distinct i.table_name, i.index_name from information_schema.statistics i left join performance_schema.table_io_waits_summary_by_index_usage p on @@performance_schema and p.object_schema = i.table_schema and p.object_name = i.table_name and p.index_name = i.index_name left join information_schema.index_statistics u on u.table_schema = i.table_schema and u.table_name = i.table_name and u.index_name = i.index_name where (@@performance_schema or @@userstat) and i.table_schema = database() and i.index_name <> 'PRIMARY' and coalesce(p.count_star, if(@@performance_schema, 0, u.rows_read), 0) = 0 union all select 'Not counted here', 'set global userstat = on starts it' from dual where not @@performance_schema and not @@userstat order by 1, 2 limit 8"
+
+/// The same for MariaDB, which counts nothing until its settings file says so. Then the lists say what to do about it.
+priv fn slow_maria() -> str {
+    let out = SLOW_MYSQL.clone()
+    for (end, columns) in [("sum_timer_wait desc limit 10", "null, null, null"), ("sum_rows_examined / (sum_rows_sent + sum_rows_affected + 1) desc limit 10", "null, null, null")] {
+        out = std.text.replace(out, "order by $end", "order by $end) union all select 'Nothing is counted until performance_schema = on stands under [mariadb] in the settings file of the server', $columns from dual where not @@performance_schema")
+    }
+    std.text.replace(out, "sql select left(digest_text, 160)", "sql (select left(digest_text, 160)")
+}
 
 const SLOW_MYSQL: str = r##"number "Time spent" format ms {
   sql select sum(sum_timer_wait) / 1000000000 as spent from performance_schema.events_statements_summary_by_digest where schema_name = database()
@@ -326,7 +352,7 @@ table "Most time in total" width 12 height 320 {
   sql select left(digest_text, 160) as query, count_star as calls, round(avg_timer_wait / 1000000000, 2) as average_ms, round(sum_timer_wait / 1000000000) as total_ms from performance_schema.events_statements_summary_by_digest where schema_name = database() order by sum_timer_wait desc limit 10
 }
 table "Many rows read for few returned" width 12 height 320 {
-  sql select left(digest_text, 160) as query, count_star as calls, sum_rows_examined as rows_read, sum_rows_sent as rows_returned from performance_schema.events_statements_summary_by_digest where schema_name = database() and sum_rows_examined > 0 order by sum_rows_examined / (sum_rows_sent + 1) desc limit 10
+  sql select left(digest_text, 160) as query, count_star as calls, sum_rows_examined as rows_read, sum_rows_sent + sum_rows_affected as rows_used from performance_schema.events_statements_summary_by_digest where schema_name = database() and sum_rows_examined > 0 order by sum_rows_examined / (sum_rows_sent + sum_rows_affected + 1) desc limit 10
 }
 table "Running now" width 12 height 200 {
   sql select id, user, time as seconds, left(info, 160) as query from information_schema.processlist where command = 'Query' and id <> connection_id() order by time desc limit 6

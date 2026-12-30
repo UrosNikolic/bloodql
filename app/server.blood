@@ -46,7 +46,12 @@ pub struct Loads {
     pub over: Option<f64> = .None
     /// Whether some belong to others and their text is kept secret.
     pub hidden: bool = false
+    /// MariaDB counts nothing until it is told to in its settings file, and says so in the first row.
+    pub quiet: bool = false
 }
+
+/// What to do about a MariaDB that counts nothing.
+pub fn quiet() -> Off { Off { title: "This server does not count its statements yet", why: "MariaDB counts them once performance_schema = on stands under [mariadb] in its settings file and it has started again. This user may not be able to do that, so whoever runs the server can." } }
 
 /// What stands in the way of the numbers, and what the person can do.
 @derive(Eq)
@@ -57,12 +62,22 @@ pub struct Off {
     pub sql: str = ""
 }
 
+/// Whether MySQL or MariaDB refused this table. One writes the name in quotes, the other in backticks with its schema in front.
+priv fn about(said: str, table: str) -> bool { std.text.contains(said, "'$table'") || std.text.contains(said, "`$table`") }
+
 /// A refusal in words that say what to do.
 pub fn refusal(kind: bloodql.db.Kind, why: str, user: str) -> Option<Off> {
     let l = std.text.lower(why)
     match kind {
         .Postgres => if std.text.contains(l, "shared_preload_libraries") { off("public", true, "") } else { .None }
-        .MySql => if std.text.contains(l, "denied") { .Some(Off { title: "This user may not see what the server counts", why: "Somebody with more rights can run this for the user of this connection.", sql: "grant select on performance_schema.* to 'user'@'host'" }) } else { .None }
+        .MySql => {
+            if !std.text.contains(l, "denied") { return .None }
+            let ask = "Somebody with more rights can run this for the user of this connection."
+            if about(l, "user") || about(l, "global_priv") || about(l, "roles_mapping") || about(l, "role_edges") { return .Some(Off { title: "This user may not see who uses the server", why: ask, sql: "grant select on mysql.* to 'user'@'host'" }) }
+            // What runs is read from both places, so one grant alone would only lead to the next refusal.
+            if std.text.contains(l, "process privilege") || about(l, "threads") || about(l, "events_statements_current") || about(l, "metadata_locks") || about(l, "data_lock_waits") { return .Some(Off { title: "This user may not see what the server does", why: ask, sql: "grant process on *.* to 'user'@'host'; grant select on performance_schema.* to 'user'@'host'" }) }
+            .Some(Off { title: "This user may not see what the server counts", why: ask, sql: "grant select on performance_schema.* to 'user'@'host'" })
+        }
         .ClickHouse => if std.text.contains(l, "query_log") { .Some(Off { title: "This server keeps no log of its queries yet", why: "The log begins with the first query that is written down. This turns it on for a user.", sql: "alter user default settings log_queries = 1" }) } else { .None }
         .SqlServer => {
             // Since 2022 the server names a smaller right for each list, and the old one still has them all.
@@ -101,12 +116,12 @@ pub fn costliest(kind: bloodql.db.Kind, schema: str, version: u64, back: u64, mo
     match kind {
         .Postgres => {
             let at = bloodql.catalog.name_in(.Postgres, schema)
-            // The names changed in version 13, and since 14 the server says when it began to count.
-            let (total, slowest) = if version >= 130_000 { ("total_exec_time", "max_exec_time") } else { ("total_time", "max_time") }
+            // The names changed in version 13, and since 14 the server says when it began to count. Before 9.5 nobody kept the slowest.
+            let (total, slowest) = if version >= 130_000 { ("total_exec_time", "max(s.max_exec_time)") } else { ("total_time", if version >= 90_500 { "max(s.max_time)" } else { "null" }) }
             let since = if version >= 140_000 { "(select extract(epoch from now() - stats_reset)::float8 from $at.pg_stat_statements_info)" } else { "null" }
             let page = "current_setting('block_size')::int8"
 // The same words count apart for every user and for a table that was made anew. Here they are one.
-            "select md5(s.query), s.query, sum(s.calls), sum(s.$total), max(s.$slowest), sum(s.rows), null, sum(s.shared_blks_hit + s.shared_blks_read) * $page, sum(s.shared_blks_read) * $page, string_agg(distinct r.rolname, ', '), sum(sum(s.$total)) over (), $since from $at.pg_stat_statements s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not like '%pg_stat_statements%' group by s.query order by sum(s.$total) desc limit $most"
+            "select md5(s.query), s.query, sum(s.calls), sum(s.$total), $slowest, sum(s.rows), null, sum(s.shared_blks_hit + s.shared_blks_read) * $page, sum(s.shared_blks_read) * $page, string_agg(distinct r.rolname, ', '), sum(sum(s.$total)) over (), $since from $at.pg_stat_statements s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not like '%pg_stat_statements%' group by s.query order by sum(s.$total) desc limit $most"
         }
         .SqlServer => "select top ($most) concat(convert(varchar(130), q.sql_handle, 2), '-', q.statement_start_offset, '-', q.statement_end_offset),
     substring(t.text, q.statement_start_offset / 2 + 1, (case q.statement_end_offset when -1 then datalength(t.text) else q.statement_end_offset end - q.statement_start_offset) / 2 + 1),
@@ -115,7 +130,7 @@ pub fn costliest(kind: bloodql.db.Kind, schema: str, version: u64, back: u64, mo
 from sys.dm_exec_query_stats q cross apply sys.dm_exec_sql_text(q.sql_handle) t
 cross apply sys.dm_exec_plan_attributes(q.plan_handle) a
 where a.attribute = 'dbid' and convert(int, a.value) = db_id() and t.encrypted = 0 order by q.total_elapsed_time desc"
-        .MySql => "select digest, coalesce(query_sample_text, digest_text), count_star, sum_timer_wait / 1e9, max_timer_wait / 1e9, sum_rows_sent + sum_rows_affected, sum_rows_examined, null, null, '', sum(sum_timer_wait / 1e9) over (), timestampdiff(second, min(first_seen) over (), now()), digest_text from performance_schema.events_statements_summary_by_digest where schema_name = database() and digest_text not like '%events_statements_summary_by_digest%' order by sum_timer_wait desc limit $most"
+        .MySql => "{{maria select 'off', null, 0, 0, 0, 0, 0, null, null, '', 0, 0, null from dual where not @@performance_schema union all (}}select digest, {{maria digest_text {{else}} coalesce(query_sample_text, digest_text)}}, count_star, sum_timer_wait / 1e9, max_timer_wait / 1e9, sum_rows_sent + sum_rows_affected, sum_rows_examined, null, null, '', (select sum(sum_timer_wait / 1e9) from performance_schema.events_statements_summary_by_digest where schema_name = database() and digest_text not like '%events_statements_summary_by_digest%'), timestampdiff(second, (select min(first_seen) from performance_schema.events_statements_summary_by_digest where schema_name = database() and digest_text not like '%events_statements_summary_by_digest%'), now()), digest_text from performance_schema.events_statements_summary_by_digest where schema_name = database() and digest_text not like '%events_statements_summary_by_digest%' order by sum_timer_wait desc limit $most{{maria )}}"
         .ClickHouse => {
             let recent = if back == 0 { "" } else { " and event_time > now() - $back and event_date >= toDate(now() - $back)" }
             "select toString(normalized_query_hash) as h, any(query), count(), sum(query_duration_ms) as t, max(query_duration_ms), sum(result_rows + written_rows), sum(read_rows), sum(read_bytes), null, any(user), sum(sum(query_duration_ms)) over (), dateDiff('second', min(min(event_time)) over (), now()) from system.query_log where type != 'QueryStart' and is_initial_query and current_database = currentDatabase() and query not like '%system.query_log%'$recent group by h order by t desc limit $most"
@@ -139,13 +154,14 @@ pub fn loads(rows: [Vec<Option<str>>]) -> Loads {
     let out = Loads {}
     for r in rows {
         if r.len() < 12 { continue }
+        if r[0].clone() == .Some("off") && r[1].clone() is .None { out.quiet = true; continue }
         let sql = r[1].clone() ?? ""
         // MySQL cuts long samples in the middle of a word, and then only its own short form is whole.
         if r.len() > 12 && std.text.ends_with(sql, "...") { sql = r[12].clone() ?? sql }
         let sample = ""
         if r.len() > 12 {
-            sql = unspaced(sql)
             let whole = r[12].clone() ?? ""
+            sql = unspaced(sql, sql == whole && std.text.contains(sql, "`"))
             if std.text.starts_with(whole, "EXECUTE IMMEDIATE '") { let (_, full) = unwrapped(whole); if full != sql { sample = move full } }
         }
         // The question for where the numbers are is only asked by this page.
@@ -161,11 +177,26 @@ pub fn loads(rows: [Vec<Option<str>>]) -> Loads {
 }
 
 /// The short form of MySQL has a space around every sign.
-priv fn unspaced(sql: str) -> str {
-    if !std.text.contains(sql, "` . `") && !std.text.contains(sql, "` ,") { return sql.clone() }
+priv fn unspaced(sql: str, short: bool) -> str {
+    if !short && !std.text.contains(sql, "` . `") && !std.text.contains(sql, "` ,") && !std.text.contains(sql, " ( * )") { return sql.clone() }
     let out = sql.clone()
     for (a, b) in [("` . `", "`.`"), (" , ", ", "), (" ( ", " ("), ("( ", "("), (" )", ")")] { out = std.text.replace(out, a, b) }
-    out
+    // Behind these names a space is a mistake.
+    for word in ["COUNT", "SUM", "MIN", "MAX", "CAST", "SUBSTRING", "SUBSTR", "MID", "TRIM", "NOW", "CURDATE", "CURTIME", "SYSDATE", "DATE_ADD", "DATE_SUB", "ADDDATE", "SUBDATE", "EXTRACT", "POSITION", "GROUP_CONCAT", "BIT_AND", "BIT_OR", "BIT_XOR", "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP"] { out = std.text.replace(out, " $word (", " $word(") }
+    unquoted(out)
+}
+
+/// The short form has every name in quotes. Only those that need them keep them.
+priv fn unquoted(sql: str) -> str {
+    let out = ""
+    let inside = false
+    for part in std.text.split(sql, "`") {
+        // A quote in a name is written twice.
+        if inside && part == "" { return sql.clone() }
+        out.push(if inside { bloodql.complete.written(.MySql, part) } else { part.clone() })
+        inside = !inside
+    }
+    if inside { out } else { sql.clone() }
 }
 
 priv fn housekeeping(sql: str) -> bool {
@@ -175,6 +206,9 @@ priv fn housekeeping(sql: str) -> bool {
     for one in ["set", "begin", "commit", "rollback", "start", "savepoint", "release", "deallocate", "reset", "show", "discard", "use"] { if word[0..to] == one { return true } }
     word == "select $$1" || word == "select 1"
 }
+
+/// How long the slowest run took. PostgreSQL 9.4 never kept that.
+pub fn slowest_text(l: Load) -> str { if l.slowest == 0.0 && l.total > 0.0 { "Not kept" } else { bloodql.ms_text(l.slowest) } }
 
 /// What happened since an earlier look. The slowest run of the time between is not known, so it stays the slowest of all.
 pub fn since(now: Loads, then: Loads) -> Loads {
@@ -257,13 +291,16 @@ pub fn size(bytes: f64) -> str {
 }
 
 /// The statement with names where PostgreSQL put numbers, so it can be opened and filled in.
-pub fn to_fill(kind: bloodql.db.Kind, sql: str) -> str {
+pub fn to_fill(kind: bloodql.db.Kind, sql: str, server: u64 = 0) -> str {
     if kind != .Postgres { return sql.clone() }
+    let marks = bloodql.catalog.older(server, 100_000)
+    let n = 0u64
     let out = ""
     let i = 0u64
     while i < sql.len() {
         let p = bloodql.editor.piece(sql, i, kind)
         let from = i
+        if marks && p.part != .Text && p.part != .Comment && left_out(sql, i) { n += 1; out.push(":value_$n"); i += 1; continue }
         if sql.byte(from) == '$' && from + 1 < sql.len() && sql.byte(from + 1) >= '0' && sql.byte(from + 1) <= '9' {
             let to = from + 1
             while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }
@@ -279,9 +316,18 @@ pub fn to_fill(kind: bloodql.db.Kind, sql: str) -> str {
     out
 }
 
+/// Before version 10 a value that was left out is a question mark. The operator of that name always has something after it.
+priv fn left_out(sql: str, at: u64) -> bool {
+    if sql.byte(at) != '?' { return false }
+    let next = at + 1
+    while next < sql.len() && (sql.byte(next) == ' ' || sql.byte(next) == '\n') { next += 1 }
+    next >= sql.len() || sql.byte(next) != '?' && sql.byte(at + 1) != '|' && sql.byte(at + 1) != '&'
+}
+
 /// How many values the statement waits for.
-priv fn holes(sql: str) -> u64 {
+priv fn holes(sql: str, server: u64) -> u64 {
     let most = 0u64
+    if bloodql.catalog.older(server, 100_000) { for i in 0..sql.len() { if left_out(sql, i) { most += 1 } }; return most }
     for i in 0..sql.len() { if sql.byte(i) == '$' { let to = i + 1; while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }; if to > i + 1 { most = std.num.max<u64>(most, (try std.num.parse_u64(sql[i + 1..to])).ok() ?? 0) } } }
     most
 }
@@ -302,20 +348,34 @@ pub fn reads(sql: str) -> bool {
     false
 }
 
+/// Whether MariaDB left the values out. It writes a question mark for each, and dots for more of them.
+priv fn blanks(sql: str) -> bool {
+    let i = 0u64
+    while i < sql.len() { let p = bloodql.editor.piece(sql, i, .MySql); if p.part != .Text && p.part != .Comment && (sql.byte(i) == '?' || sql.byte(i) == '.' && i + 2 < sql.len() && sql[i..i + 3] == "...") { return true }; i = if p.part == .Text || p.part == .Comment { p.to } else { bloodql.editor.next(sql, i) } }
+    false
+}
+
+/// Why there is no advice about a recorded statement, or nothing when there can be some.
+pub fn unplanned(kind: bloodql.db.Kind, sql: str, server: u64) -> str {
+    if kind == .Postgres && bloodql.catalog.older(server, 120_000) && reads(sql) && holes(sql, server) > 0 { "This server cannot plan a statement whose values were left out, so there is no advice about it. PostgreSQL 12 and later can." } else if kind == .MySql && bloodql.catalog.maria(server) && reads(sql) && blanks(sql) { "MariaDB keeps a statement without its values, so there is no advice about it. Open it in a query and put some in to see its plan." } else { "" }
+}
+
 /// The statements that ask for the plan of a recorded one. Nothing of it runs, and the values are not needed.
-pub fn plan_steps(kind: bloodql.db.Kind, sql: str, id: str = "") -> Vec<str> {
+pub fn plan_steps(kind: bloodql.db.Kind, sql: str, id: str = "", server: u64 = 0) -> Vec<str> {
     if kind == .SqlServer { return kept_plan(id) }
     if !reads(sql) { return [] }
     match kind {
         .Postgres => {
-            let n = holes(sql)
+            let n = holes(sql, server)
             if n == 0 { return ["explain (format json) $sql"] }
+            // Before version 12 it can only plan for given values, and those are not known.
+            if bloodql.catalog.older(server, 120_000) { return [] }
             let nulls: Vec<str> = []
             for _i in 0..n { nulls.push("null") }
             // Each step has a transaction of its own that can only read, so the setting is for the connection.
             ["deallocate all", "set plan_cache_mode = force_generic_plan", "prepare bloodql_look as $sql", "explain (format json) execute bloodql_look(${std.text.join(nulls, ", ")})"]
         }
-        _ => ["${bloodql.explain.before(sql, kind, false)}$sql"]
+        _ => if kind == .MySql && bloodql.catalog.maria(server) && blanks(sql) { [] } else { ["${bloodql.explain.before(sql, kind, false, server)}$sql"] }
     }
 }
 
@@ -364,10 +424,15 @@ pub fn in_place(before: [Busy], now: [Busy], at: i64) -> Vec<Busy> {
     out
 }
 
+/// Every kind of lock with its level, and the level from which another one is in its way.
+priv const LEVELS: str = "(values ('AccessShareLock', 1, 8), ('RowShareLock', 2, 7), ('RowExclusiveLock', 3, 5), ('ShareUpdateExclusiveLock', 4, 4), ('ShareLock', 5, 3), ('ShareRowExclusiveLock', 6, 3), ('ExclusiveLock', 7, 2), ('AccessExclusiveLock', 8, 1))"
+/// Who holds what a session waits for, on servers before 9.6. Two locks of level 5 do not mind each other.
+pub const HOLDERS: str = "(select string_agg(distinct h.pid::text, ',') from pg_locks w join pg_locks h on h.granted and h.pid <> w.pid and h.locktype = w.locktype and h.database is not distinct from w.database and h.relation is not distinct from w.relation and h.page is not distinct from w.page and h.tuple is not distinct from w.tuple and h.virtualxid is not distinct from w.virtualxid and h.transactionid is not distinct from w.transactionid and h.classid is not distinct from w.classid and h.objid is not distinct from w.objid and h.objsubid is not distinct from w.objsubid join $LEVELS lw(mode, level, least) on lw.mode = w.mode join $LEVELS lh(mode, level, least) on lh.mode = h.mode where w.pid = a.pid and not w.granted and lh.level >= lw.least and not (lw.level = 5 and lh.level = 5))"
+
 /// Everything that is busy or holds something, but not this connection itself.
 pub fn running(kind: bloodql.db.Kind) -> str {
     match kind {
-        .Postgres => "select a.pid::text, a.query, a.usename, a.application_name, coalesce(host(a.client_addr), 'this computer'), a.state, case when a.wait_event_type in ('Lock', 'LWLock', 'IO') then a.wait_event_type || ' ' || a.wait_event else '' end, (extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000)::float8, (extract(epoch from clock_timestamp() - a.xact_start) * 1000)::float8, array_to_string(pg_blocking_pids(a.pid), ','), (select string_agg(distinct c.relname, ', ') from pg_locks l join pg_class c on c.oid = l.relation where l.pid = a.pid and l.granted and l.locktype = 'relation' and l.database = (select oid from pg_database where datname = current_database()) and c.relkind in ('r', 'p', 'm') and l.mode not in ('AccessShareLock', 'RowShareLock')) from pg_stat_activity a where a.pid <> pg_backend_pid() and a.datname = current_database() and a.state <> 'idle' and a.backend_type = 'client backend' order by a.query_start"
+        .Postgres => "{{9.4 select a.pid::text, a.query, a.usename, a.application_name, coalesce(host(a.client_addr), 'this computer'), a.state, {{9.6 case when a.wait_event_type in ('Lock', 'LWLock', 'IO') then a.wait_event_type || ' ' || a.wait_event else '' end {{else}} case when a.waiting then 'Lock' else '' end}}, (extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000)::float8, (extract(epoch from clock_timestamp() - a.xact_start) * 1000)::float8, {{9.6 array_to_string(pg_blocking_pids(a.pid), ',') {{else}} $HOLDERS}}, (select string_agg(distinct c.relname, ', ') from pg_locks l join pg_class c on c.oid = l.relation where l.pid = a.pid and l.granted and l.locktype = 'relation' and l.database = (select oid from pg_database where datname = current_database()) and c.relkind in ('r', 'p', 'm') and l.mode not in ('AccessShareLock', 'RowShareLock')) from pg_stat_activity a where a.pid <> pg_backend_pid() and a.datname = current_database() and a.state <> 'idle'{{10  and a.backend_type = 'client backend'}} order by a.query_start}}"
         // A session that does nothing and still has a transaction open is mostly who everybody waits for, and it has no request.
         // The names come from the lists and not from `object_name`, which waits for the very lock this is about.
         .SqlServer => "with held as (
@@ -387,7 +452,12 @@ outer apply sys.dm_exec_sql_text(coalesce(r.sql_handle, c.most_recent_sql_handle
 outer apply (select min(a.transaction_begin_time) as since from sys.dm_tran_session_transactions w join sys.dm_tran_active_transactions a on a.transaction_id = w.transaction_id where w.session_id = s.session_id) x
 where s.is_user_process = 1 and s.session_id <> @@spid and (r.session_id is not null or s.open_transaction_count > 0)
     and (s.database_id = db_id() or s.session_id in (select id from held)) order by coalesce(x.since, r.start_time), s.session_id"
-        .MySql => "select p.id, coalesce(p.info, (select h.sql_text from performance_schema.events_statements_current h join performance_schema.threads t on t.thread_id = h.thread_id where t.processlist_id = p.id order by h.event_id desc limit 1)), p.user, '', p.host, if(p.command = 'Sleep', 'idle in transaction', 'active'), coalesce(p.state, ''), p.time * 1000, timestampdiff(microsecond, x.trx_started, now(6)) / 1000, concat_ws(',', (select group_concat(distinct b.processlist_id) from performance_schema.data_lock_waits w join performance_schema.threads r on r.thread_id = w.requesting_thread_id join performance_schema.threads b on b.thread_id = w.blocking_thread_id where r.processlist_id = p.id), (select group_concat(distinct b.processlist_id) from performance_schema.metadata_locks w join performance_schema.threads r on r.thread_id = w.owner_thread_id join performance_schema.metadata_locks g on g.object_type = w.object_type and g.object_schema <=> w.object_schema and g.object_name <=> w.object_name and g.lock_status = 'GRANTED' and g.owner_thread_id <> w.owner_thread_id join performance_schema.threads b on b.thread_id = g.owner_thread_id where r.processlist_id = p.id and w.lock_status = 'PENDING')), (select group_concat(distinct l.object_name) from performance_schema.data_locks l join performance_schema.threads r on r.thread_id = l.thread_id where r.processlist_id = p.id and l.lock_status = 'GRANTED' and l.lock_mode like '%X%') from information_schema.processlist p left join information_schema.innodb_trx x on x.trx_mysql_thread_id = p.id where p.id <> connection_id() and p.command not in ('Daemon', 'Binlog Dump') and (p.command <> 'Sleep' or x.trx_id is not null) and (p.db = database() or p.db is null) order by p.time desc"
+        .MySql => "{{maria select p.id, coalesce(p.info, ''), p.user, '', p.host, if(p.command = 'Sleep', 'idle in transaction', 'active'), coalesce(p.state, ''), p.time_ms, timestampdiff(microsecond, x.trx_started, now(6)) / 1000,
+  concat_ws(',', (select group_concat(distinct b.trx_mysql_thread_id) from information_schema.innodb_lock_waits w join information_schema.innodb_trx r on r.trx_id = w.requesting_trx_id join information_schema.innodb_trx b on b.trx_id = w.blocking_trx_id where r.trx_mysql_thread_id = p.id),
+    (select group_concat(distinct b.processlist_id) from performance_schema.metadata_locks w join performance_schema.threads r on r.thread_id = w.owner_thread_id join performance_schema.metadata_locks g on g.object_type = w.object_type and g.object_schema <=> w.object_schema and g.object_name <=> w.object_name and g.lock_status = 'GRANTED' and g.owner_thread_id <> w.owner_thread_id join performance_schema.threads b on b.thread_id = g.owner_thread_id where r.processlist_id = p.id and w.lock_status = 'PENDING')),
+  (select group_concat(distinct trim(both '`' from substring_index(l.lock_table, '`.`', -1))) from information_schema.innodb_locks l where l.lock_trx_id = x.trx_id and l.lock_mode like '%X%' and not l.lock_id <=> x.trx_requested_lock_id)
+from information_schema.processlist p left join information_schema.innodb_trx x on x.trx_mysql_thread_id = p.id where p.id <> connection_id() and p.user <> 'system user' and p.command not in ('Daemon', 'Binlog Dump') and (p.command <> 'Sleep' or x.trx_id is not null) and (p.db = database() or p.db is null) order by p.time_ms desc
+{{else}} select p.id, coalesce(p.info, (select h.sql_text from performance_schema.events_statements_current h join performance_schema.threads t on t.thread_id = h.thread_id where t.processlist_id = p.id order by h.event_id desc limit 1)), p.user, '', p.host, if(p.command = 'Sleep', 'idle in transaction', 'active'), coalesce(p.state, ''), p.time * 1000, timestampdiff(microsecond, x.trx_started, now(6)) / 1000, concat_ws(',', (select group_concat(distinct b.processlist_id) from performance_schema.data_lock_waits w join performance_schema.threads r on r.thread_id = w.requesting_thread_id join performance_schema.threads b on b.thread_id = w.blocking_thread_id where r.processlist_id = p.id), (select group_concat(distinct b.processlist_id) from performance_schema.metadata_locks w join performance_schema.threads r on r.thread_id = w.owner_thread_id join performance_schema.metadata_locks g on g.object_type = w.object_type and g.object_schema <=> w.object_schema and g.object_name <=> w.object_name and g.lock_status = 'GRANTED' and g.owner_thread_id <> w.owner_thread_id join performance_schema.threads b on b.thread_id = g.owner_thread_id where r.processlist_id = p.id and w.lock_status = 'PENDING')), (select group_concat(distinct l.object_name) from performance_schema.data_locks l join performance_schema.threads r on r.thread_id = l.thread_id where r.processlist_id = p.id and l.lock_status = 'GRANTED' and l.lock_mode like '%X%') from information_schema.processlist p left join information_schema.innodb_trx x on x.trx_mysql_thread_id = p.id where p.id <> connection_id() and p.command not in ('Daemon', 'Binlog Dump') and (p.command <> 'Sleep' or x.trx_id is not null) and (p.db = database() or p.db is null) order by p.time desc}}"
         .Trino => "select query_id, $TRINO_INSIDE, \"user\", source, '', 'active', case state when 'QUEUED' then 'waits in line' when 'PLANNING' then 'is being planned' when 'FINISHING' then 'is ending' else '' end, date_diff('millisecond', created, now()), null, '', '' from system.runtime.queries where state not in ('FINISHED', 'FAILED') and query not like '%system.runtime.%' order by created"
         .ClickHouse => "select query_id, query, user, client_name, IPv6NumToString(address), 'active', '', elapsed * 1000, null, '', '' from system.processes where is_initial_query and query_id != queryID() order by elapsed desc"
         _ => ""

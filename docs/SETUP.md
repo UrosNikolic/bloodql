@@ -38,6 +38,23 @@ Costliest statements and Running now need `VIEW SERVER STATE`. Without it BloodQ
 
 BloodQL reads text in every collation SQL Server has, also the old ones such as Cyrillic, Greek or Japanese in `char` and `varchar`.
 
+## MariaDB
+
+Paste an address such as `mariadb://ana@db.example.com/shop`, or the `jdbc:mariadb://` link you already have. To type it in, choose Add a database, then Set up by hand, then MariaDB.
+
+1. Fill in the host, the port, the database and the user. MariaDB answers on 3306 unless somebody changed it
+2. Type the password. It works the same for `mysql_native_password`, `ed25519`, `parsec`, `caching_sha2_password` and PAM, and one that would go over the line in the open waits for an encrypted one
+3. Under Encryption, choose how strict to be. A server on this computer starts without it, and any other with the full check
+
+BloodQL is tested with MariaDB 10.6, 10.11, 11.4, 11.8 and 13.1. Backups need `mariadb-dump`, which comes with the MariaDB client.
+
+- macOS with Homebrew `brew install mariadb`
+- Debian and Ubuntu `sudo apt install mariadb-client`
+- Fedora `sudo dnf install mariadb`
+- Arch `sudo pacman -S mariadb-clients`
+
+The [MariaDB page of the help](help/12-mariadb.md) shows the rest, from the rows of last week to fixing a slow query.
+
 ## Convex
 
 Open your project in the Convex dashboard, go to the settings of the deployment, and copy two things. The Cloud URL, such as `https://happy-otter-123.eu-west-1.convex.cloud`, and a deploy key.

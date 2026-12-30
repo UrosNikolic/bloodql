@@ -186,7 +186,7 @@ pub fn from_env(text: str, project: str) -> Vec<Found> {
         out.push(Found { c: move c, app: .Env, password: move password })
     }
     let laravel = value_of(all, ["DB_CONNECTION", "DB_DRIVER", "DB_TYPE", "DB_ENGINE"])
-    let sets: [(str, bloodql.db.Kind)] = [("DB", .Postgres), ("PG", .Postgres), ("POSTGRES", .Postgres), ("MYSQL", .MySql), ("CLICKHOUSE", .ClickHouse), ("MSSQL", .SqlServer), ("SQLSERVER", .SqlServer), ("TRINO", .Trino)]
+    let sets: [(str, bloodql.db.Kind)] = [("DB", .Postgres), ("PG", .Postgres), ("POSTGRES", .Postgres), ("MYSQL", .MySql), ("MARIADB", .MySql), ("CLICKHOUSE", .ClickHouse), ("MSSQL", .SqlServer), ("SQLSERVER", .SqlServer), ("TRINO", .Trino)]
     for (head, usual) in sets {
         let kind: bloodql.db.Kind = if head != "DB" { usual } else {
             let port = value_of(all, ["DB_PORT"])
@@ -204,7 +204,7 @@ pub fn from_env(text: str, project: str) -> Vec<Found> {
         let host = filled(all, value_of(all, ["${head}_HOST", "${head}HOST", "${head}_SERVER"]))
         let user = filled(all, value_of(all, ["${head}_USERNAME", "${head}_USER", "${head}USER"]))
         if host == "" && (database == "" || user == "") { continue }
-        let c = bloodql.connection.Connection { kind, host: host.clone(), port: value_of(all, ["${head}_PORT", "${head}PORT"]), database, user, tls: tls_of(value_of(all, ["${head}_SSLMODE", "${head}SSLMODE"]), usual_tls(host)) }
+        let c = bloodql.connection.Connection { kind, host: host.clone(), port: value_of(all, ["${head}_PORT", "${head}PORT"]), database, user, maria: kind == .MySql && (head == "MARIADB" || head == "DB" && is_maria(laravel)), tls: tls_of(value_of(all, ["${head}_SSLMODE", "${head}SSLMODE"]), usual_tls(host)) }
         if c.port == "" && kind == .ClickHouse { c.tls = usual_tls(host) }
         if kind == .SqlServer { c.tls = .Full }
         let known = false
@@ -250,12 +250,13 @@ priv fn engine_of(word: str) -> Option<bloodql.db.Kind> {
     .None
 }
 
+priv fn is_maria(word: str) -> bool { std.text.contains(std.text.lower(word), "maria") }
+
 /// Reads the links that Java programs use, which put `jdbc:` in front and the user behind.
 fn from_jdbc(link: str) -> Option<(bloodql.connection.Connection, str)> {
     let text = std.text.trim(link)
     if std.text.starts_with(text, "jdbc:") { text = text[5..text.len()].clone() }
     if std.text.starts_with(text, "ch:") { text = "clickhouse${text[2..text.len()]}" }
-    if std.text.starts_with(text, "mariadb:") { text = "mysql${text[7..text.len()]}" }
     if std.text.starts_with(text, "clickhouse:http") { text = text[11..text.len()].clone() }
     if std.text.starts_with(text, "sqlite:") && !std.text.starts_with(text, "sqlite://") { return .Some((bloodql.connection.from_file(text[7..text.len()].clone()), "")) }
     // SQL Server JDBC uses semicolons instead of a query string. A braced value
@@ -269,6 +270,10 @@ fn from_jdbc(link: str) -> Option<(bloodql.connection.Connection, str)> {
         if c.host == "" { return .None }
         let one = bloodql.connection.settled_link(c)
         return .Some((move one, move password))
+    }
+    // The driver of MariaDB can spread the work over several servers and says how before the first one.
+    for how in ["replication", "sequential", "loadbalance", "load-balance-read", "failover"] {
+        if std.text.starts_with(text, "mariadb:$how:") { text = "mariadb:${text[9 + how.len()..text.len()]}"; break }
     }
     // A link without a server means this computer.
     let kind = std.text.find(text, ":") catch { _ => return .None }
@@ -296,6 +301,7 @@ pub fn from_dbeaver(text: str) -> Vec<Found> {
                 else if kind == .SqlServer { out.push(Found { c: move c, app: .DBeaver, cannot: "This link" }); continue }
             }
             c.kind = kind
+            c.maria = kind == .MySql && is_maria(field(one, "driver"))
             c.name = name
             if kind == .Sqlite {
                 if c.file == "" { c.file = field(set, "database") }
@@ -459,12 +465,13 @@ pub fn from_dbx(text: str) -> Vec<Found> {
         let word = field(one, "db_type")
         if word == "" { continue }
         let c = bloodql.connection.Connection { name: field(one, "name"), folder: dbx_folder(layout, order, field(one, "id"), 0) }
-        let known: Option<bloodql.db.Kind> = match word { "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "clickhouse" => .Some(.ClickHouse), "mssql" | "sqlserver" => .Some(.SqlServer), "sqlite" => .Some(.Sqlite), "trino" => .Some(.Trino), _ => .None }
+        let known: Option<bloodql.db.Kind> = match word { "postgres" => .Some(.Postgres), "mysql" | "mariadb" => .Some(.MySql), "clickhouse" => .Some(.ClickHouse), "mssql" | "sqlserver" => .Some(.SqlServer), "sqlite" => .Some(.Sqlite), "trino" => .Some(.Trino), _ => .None }
         let .Some(kind) = known else {
             out.push(Found { c: move c, app: .Dbx, cannot: written(word) })
             continue
         }
         c.kind = kind
+        c.maria = is_maria(word)
         if kind == .Sqlite {
             // The path stands where others have the server.
             c.file = field(one, "host")
@@ -665,6 +672,7 @@ pub fn from_tableplus(text: str) -> Vec<Found> {
             continue
         }
         c.kind = kind
+        c.maria = is_maria(driver)
         if kind == .Sqlite {
             c.file = value_of(row, ["DatabasePath", "DatabaseHost"])
             c.tls = .Off
@@ -724,7 +732,7 @@ pub fn from_datagrip(text: str, own: str, tunnels: str) -> Vec<Found> {
         }
         let name = c.name.clone()
         if read is .Some((known, _)) { c = known.clone() }
-        if kind is .Some(k) { c.kind = k }
+        if kind is .Some(k) { c.kind = k; c.maria = k == .MySql && is_maria("$driver $link") }
         c.name = name
         for two in more {
             if two.of("uuid") != one.of("uuid") || one.of("uuid") == "" { continue }

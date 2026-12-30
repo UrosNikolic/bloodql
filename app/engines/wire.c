@@ -303,7 +303,7 @@ static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char
     char *unlocked = NULL;
     ERR_clear_error();
     w->ctx = SSL_CTX_new(TLS_client_method());
-    if (!w->ctx) abort();
+    if (!w->ctx) { ok = tls_failed(w, "Could not start an encrypted connection.", host, r); goto done; }
     SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
     // TDS 7.x uses the TLS 1.2 handshake inside PRELOGIN packets.
     if (transport) {
@@ -348,6 +348,7 @@ static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char
         else if (pin && !pins_equal(w->ssl, pin)) ok = pin_failed(r, "SQL Server presented a different certificate than the one chosen for this connection.");
         else papers_keep(s, w->ssl);
     }
+done:
     BIO_free_all(transport);
     X509_free(pin);
     free(mode);
@@ -436,6 +437,18 @@ size_t wire_some(Wire *w, void *out, size_t room) {
     memcpy(out, w->data + w->from, n);
     w->from += n;
     return n;
+}
+
+bool wire_papers_refused(const Wire *w, bool *sent) {
+    if (!w->ssl) return false;
+    *sent = SSL_get_certificate(w->ssl) != NULL;
+    // With TLS 1.3 this only arrives after the line seemed open.
+    switch (ERR_GET_REASON(ERR_peek_last_error())) {
+        case SSL_R_TLSV1_ALERT_UNKNOWN_CA: case SSL_R_SSLV3_ALERT_BAD_CERTIFICATE: case SSL_R_SSLV3_ALERT_UNSUPPORTED_CERTIFICATE:
+        case SSL_R_SSLV3_ALERT_CERTIFICATE_REVOKED: case SSL_R_SSLV3_ALERT_CERTIFICATE_EXPIRED: case SSL_R_SSLV3_ALERT_CERTIFICATE_UNKNOWN:
+        case SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED: return true;
+        default: return false;
+    }
 }
 
 bool wire_exactly(Wire *w, void *out, size_t len) {

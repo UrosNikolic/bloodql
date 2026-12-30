@@ -67,13 +67,16 @@ priv fn first_word(sql: str, kind: bloodql.db.Kind) -> str {
 }
 
 /// The words to put before a statement, or nothing when the statement asks for a plan itself.
-pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
+pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool, server: u64 = 0) -> str {
     let first = first_word(sql, kind)
     if first == "explain" || first == "describe" || first == "desc" { return "" }
+    // MariaDB has a word of its own for a plan with times, and gives no tree. A change is only planned and never run.
+    if kind == .MySql && bloodql.catalog.maria(server) { return if first == "analyze" { "" } else if measure && (first == "select" || first == "with" || first == "values") { "analyze format=json " } else { "explain format=json " } }
     let text = match kind {
         // The engine sends these alone, as the server wants it, and turns them off again.
         .SqlServer => if measure { "set statistics xml on;\n" } else { "set showplan_xml on;\n" }
-        .Postgres => if measure { "explain (analyze, buffers, settings, format json) " } else { "explain (settings, format json) " }
+        // What was set apart from the usual is only told since version 12.
+        .Postgres => if bloodql.catalog.older(server, 120_000) { if measure { "explain (analyze, buffers, format json) " } else { "explain (format json) " } } else if measure { "explain (analyze, buffers, settings, format json) " } else { "explain (settings, format json) " }
         .MySql => if first != "select" && first != "with" && first != "table" && first != "values" { "explain " } else if measure { "explain analyze " } else { "explain format=tree " }
         .ClickHouse => if measure { "explain analyze " } else { "explain json = 1, indexes = 1 " }
         .Trino => if measure { "explain analyze " } else { "explain (type distributed, format json) " }
@@ -81,6 +84,20 @@ pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
     }
     text.clone()
 }
+
+/// How a plan is asked for. MariaDB plans a change only outside of a transaction that reads, so where changes are allowed
+/// everything is taken back afterwards instead.
+pub fn mode(server: u64, changes: bool) -> bloodql.db.Mode { if changes && bloodql.catalog.maria(server) { .Look } else { .Read } }
+
+/// Whether this server refuses to plan the statement here.
+pub fn unplannable(sql: str, kind: bloodql.db.Kind, server: u64, changes: bool) -> bool {
+    if changes || kind != .MySql || !bloodql.catalog.maria(server) { return false }
+    let first = first_word(sql, kind)
+    first == "update" || first == "delete" || first == "insert" || first == "replace"
+}
+
+/// Why there is no plan for a change where MariaDB may only read.
+pub const MARIA_READS_ONLY: str = "MariaDB plans a change only where changes are allowed, and here it may only read. Explain a select with the same condition instead, which finds its rows the same way."
 
 /// The steps out of the rows that came back.
 pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Plan fails { Unread } {
@@ -90,7 +107,7 @@ pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Pl
     let p = Plan {}
     match kind {
         .Postgres => postgres(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } }
-        .MySql => if names.len() > 1 { mysql_rows(mut p, names, rows) } else { mysql_tree(mut p, all) }
+        .MySql => if names.len() > 1 { mysql_rows(mut p, names, rows) } else if std.text.starts_with(std.text.trim(all), "{") { maria(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { mysql_tree(mut p, all) }
         .ClickHouse => if std.text.starts_with(std.text.trim(all), "[") || std.text.starts_with(std.text.trim(all), "{") { clickhouse(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { clickhouse_text(mut p, all) }
         .SqlServer => sqlserver(mut p, all)
         .Trino => if std.text.starts_with(std.text.trim(all), "{") { trino(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { trino_text(mut p, all) }

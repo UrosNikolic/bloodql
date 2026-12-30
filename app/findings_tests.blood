@@ -2,7 +2,7 @@
 namespace bloodql.explain
 
 priv fn done(session: u64, mode: bloodql.db.Mode, sql: str) needs { bloodql.db.Engines, std.sys.Stdio } {
-    assert bloodql.db.run(session, 3, mode, 0, [bloodql.db.Statement.of(sql)])
+    assert bloodql.db.run(session, 3, mode, 0, [bloodql.db.Statement.ours(sql)])
     let r = bloodql.db.wait()
     bloodql.db.Engines.free(r.handle)
     if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
@@ -10,31 +10,31 @@ priv fn done(session: u64, mode: bloodql.db.Mode, sql: str) needs { bloodql.db.E
 }
 
 /// The fastest of three, since the first run may read from disk.
-priv fn best_of(kind: bloodql.db.Kind, session: u64, sql: str) -> Plan needs { bloodql.db.Engines } {
-    let best = asked(kind, session, sql, true)
-    for _ in 0..2 { let p = asked(kind, session, sql, true); if (p.total ?? 1.0e9) < (best.total ?? 1.0e9) { best = move p } }
+priv fn best_of(kind: bloodql.db.Kind, session: u64, sql: str, server: u64 = 0) -> Plan needs { bloodql.db.Engines } {
+    let best = asked(kind, session, sql, true, server)
+    for _ in 0..2 { let p = asked(kind, session, sql, true, server); if (p.total ?? 1.0e9) < (best.total ?? 1.0e9) { best = move p } }
     best
 }
 
 priv fn titles(list: [Finding]) -> str { let out: Vec<str> = []; for f in list { out.push("${f.title} | ${f.why} | ${f.help} | ${f.sql}") }; std.text.join(out, "\n") }
 
 /// The statement, how its first finding begins, what the fix says, and how many times faster it has to get.
-priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: str, times: f64, mut log: str) needs { bloodql.db.Engines, std.sys.Stdio } {
-    let before = best_of(kind, session, sql)
-    let list = findings(kind, before, sql)
+priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: str, times: f64, mut log: str, server: u64 = 0) needs { bloodql.db.Engines, std.sys.Stdio } {
+    let before = best_of(kind, session, sql, server)
+    let list = findings(kind, before, sql, false, server)
     log.push("== $sql\n${titles(list)}\n")
     if list.len() == 0 { log.push("WRONG nothing found, wanted $title\n"); return }
     if !std.text.starts_with(list[0].title, title) || list[0].sql != fix { log.push("WRONG wanted $title | $fix\n"); return }
     if fix == "" { return }
     for one in std.text.split(fix, ";\n") { done(session, .Plain, one) }
     if kind == .Postgres && std.text.starts_with(fix, "create index") { let words = std.text.split(fix, " on "); done(session, .Plain, "analyze ${std.text.split(words[1], " ")[0]}") }
-    let after = best_of(kind, session, sql)
-    let still = findings(kind, after, sql)
+    let after = best_of(kind, session, sql, server)
+    let still = findings(kind, after, sql, false, server)
     let gone = true
     for f in still { if f.title == list[0].title { gone = false } }
     // On a busy machine one good moment is enough.
     let quick = after.total ?? 1.0e9
-    for _ in 0..4 { if (before.total ?? 0.0) / std.f64.max(quick, 0.001) < times { quick = std.f64.min(quick, best_of(kind, session, sql).total ?? 1.0e9) } }
+    for _ in 0..4 { if (before.total ?? 0.0) / std.f64.max(quick, 0.001) < times { quick = std.f64.min(quick, best_of(kind, session, sql, server).total ?? 1.0e9) } }
     let faster = (before.total ?? 0.0) / std.f64.max(quick, 0.001)
     log.push("-> ${time_text(before.total ?? 0.0)} before, ${time_text(after.total ?? 0.0)} after\n")
     // Under a millisecond a difference says more about the machine than about the plan.
@@ -51,37 +51,38 @@ priv fn advised_on_postgres(port: str) needs { bloodql.db.Engines, std.sys.Stdio
         "insert into advise_test.people select i, 'Person ' || i, 'P' || i || '@example.com', 'city ' || i % 200, 'region ' || i % 200 / 10 from generate_series(1, 40000) i",
         "create table advise_test.visits (id int primary key, person int, status text, total numeric, note text, at timestamptz) with (autovacuum_enabled = false)",
         "insert into advise_test.visits select i, (i * 7919) % 40000 + 1, case when i % 50 = 0 then 'open' else 'done' end, i % 1000, md5(i::text), '2024-01-01'::timestamptz + (i * 7919 % 200000) * interval '1 minute' from generate_series(1, 200000) i",
-        "analyze advise_test.people", "analyze advise_test.visits", "set max_parallel_workers_per_gather = 0", "set jit = off",
+        "analyze advise_test.people", "analyze advise_test.visits", "{{9.6 set max_parallel_workers_per_gather = 0}}", "{{11 set jit = off}}",
     ] { done(s, .Plain, sql) }
     let log = ""
+    let server = bloodql.lab_server(port)
     let c = "create index concurrently"
-    proven(.Postgres, s, "select id, person from advise_test.visits where person = 77", "Reads all 200,000 rows of visits to keep 5", "$c visits_person on advise_test.visits (person)", 10.0, mut log)
-    proven(.Postgres, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 200,000 rows of visits to keep 200", "$c visits_status_total on advise_test.visits (status, total)", 5.0, mut log)
-    proven(.Postgres, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 40,000 rows of people to keep 1", "$c people_lower_email on advise_test.people ((lower(email)))", 10.0, mut log)
-    proven(.Postgres, s, "select id from advise_test.visits where note like '%abcde%'", "Reads all 200,000 rows of visits to keep", "create extension if not exists pg_trgm;\n$c visits_note_words on advise_test.visits using gin (note gin_trgm_ops)", 5.0, mut log)
-    proven(.Postgres, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 200,000 rows to give the first 20", "$c visits_at on advise_test.visits (at)", 10.0, mut log)
-    proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Reads all 40,000 rows of people to keep 200", "$c people_city_region on advise_test.people (city, region)", 5.0, mut log)
-    proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Expected 10 rows from people and got 200", "create statistics advise_test.people_city_region_together on city, region from advise_test.people;\nalter statistics advise_test.people_city_region_together set statistics 1000;\nanalyze advise_test.people", 0.3, mut log)
+    proven(.Postgres, s, "select id, person from advise_test.visits where person = 77", "Reads all 200,000 rows of visits to keep 5", "$c visits_person on advise_test.visits (person)", 10.0, mut log, server)
+    proven(.Postgres, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 200,000 rows of visits to keep 200", "$c visits_status_total on advise_test.visits (status, total)", 5.0, mut log, server)
+    proven(.Postgres, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 40,000 rows of people to keep 1", "$c people_lower_email on advise_test.people ((lower(email)))", 10.0, mut log, server)
+    proven(.Postgres, s, "select id from advise_test.visits where note like '%abcde%'", "Reads all 200,000 rows of visits to keep", "create extension if not exists pg_trgm;\n$c visits_note_words on advise_test.visits using gin (note gin_trgm_ops)", 5.0, mut log, server)
+    proven(.Postgres, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 200,000 rows to give the first 20", "$c visits_at on advise_test.visits (at)", 10.0, mut log, server)
+    proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Reads all 40,000 rows of people to keep 200", "$c people_city_region on advise_test.people (city, region)", 5.0, mut log, server)
+    proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Expected 10 rows from people and got 200", if server < 100_000 { "" } else { "create statistics advise_test.people_city_region_together on city, region from advise_test.people;\n${if server < 130_000 { "alter table advise_test.people alter column city set statistics 1000, alter column region set statistics 1000" } else { "alter statistics advise_test.people_city_region_together set statistics 1000" }};\nanalyze advise_test.people" }, 0.3, mut log, server)
     // Its words promise nothing, and on a busy machine a sort in memory waits for the processor like any other.
-    proven(.Postgres, s, "select * from advise_test.visits order by note, id", "Sorts ", "set work_mem = '64MB'", 0.25, mut log)
-    proven(.Postgres, s, "select id from advise_test.visits order by id offset 150000 limit 10", "Reads 150,000 rows only to skip them", "", 1.0, mut log)
+    proven(.Postgres, s, "select * from advise_test.visits order by note, id", "Sorts ", "set work_mem = '64MB'", 0.25, mut log, server)
+    proven(.Postgres, s, "select id from advise_test.visits order by id offset 150000 limit 10", "Reads 150,000 rows only to skip them", "", 1.0, mut log, server)
     // Forty thousand rows are read for two hundred, though the key has an index.
-    proven(.Postgres, s, "select v.id, p.name from advise_test.visits v join advise_test.people p on p.id = v.person where v.status = 'open' and v.total > 940", "Reads all 40,000 rows of people for 200 matches", "set random_page_cost = 1.1", 2.0, mut log)
+    if server >= 90_500 { proven(.Postgres, s, "select v.id, p.name from advise_test.visits v join advise_test.people p on p.id = v.person where v.status = 'open' and v.total > 940", "Reads all 40,000 rows of people for 200 matches", "set random_page_cost = 1.1", 2.0, mut log, server) }
     done(s, .Plain, "reset random_page_cost")
     done(s, .Plain, "drop index advise_test.visits_status_total")
-    proven(.Postgres, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "$c visits_total on advise_test.visits (total)", 5.0, mut log)
+    proven(.Postgres, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "$c visits_total on advise_test.visits (total)", 5.0, mut log, server)
     for sql in ["vacuum analyze advise_test.visits", "update advise_test.visits set note = note", "set enable_bitmapscan = off", "set enable_seqscan = off"] { done(s, .Plain, sql) }
     // An index that has everything, but cannot say which rows are still valid.
-    proven(.Postgres, s, "select count(person) from advise_test.visits where person between 1 and 6000", "Goes back to visits for", "vacuum advise_test.visits", 1.0, mut log)
+    proven(.Postgres, s, "select count(person) from advise_test.visits where person between 1 and 6000", "Goes back to visits for", "vacuum advise_test.visits", 1.0, mut log, server)
     for sql in ["reset enable_bitmapscan", "reset enable_seqscan"] { done(s, .Plain, sql) }
     // The key has an index, so another one would not help.
     for sql in ["set enable_indexscan = off", "set enable_indexonlyscan = off", "set enable_bitmapscan = off", "set enable_nestloop = on"] { done(s, .Plain, sql) }
-    proven(.Postgres, s, "select name from advise_test.people where id = 77", "Postgres is told to avoid", "set enable_indexscan = on;\nset enable_indexonlyscan = on;\nset enable_bitmapscan = on", 10.0, mut log)
+    if server >= 120_000 { proven(.Postgres, s, "select name from advise_test.people where id = 77", "Postgres is told to avoid", "set enable_indexscan = on;\nset enable_indexonlyscan = on;\nset enable_bitmapscan = on", 10.0, mut log, server) }
     for sql in ["reset enable_indexscan", "reset enable_indexonlyscan", "reset enable_bitmapscan"] { done(s, .Plain, sql) }
     std.sys.Fs.write_atomic("/tmp/bloodql-advise-$port.txt", log) catch { _ => () }
     // Nothing is said about what is fine.
     let sql = "select id from advise_test.people where id = 77"
-    let fine = titles(findings(.Postgres, best_of(.Postgres, s, sql), sql))
+    let fine = titles(findings(.Postgres, best_of(.Postgres, s, sql, server), sql))
     // Other tests read this server too, so nothing stays, whatever came out.
     done(s, .Plain, "drop schema advise_test cascade")
     assert !std.text.contains(log, "WRONG")
@@ -102,11 +103,25 @@ test "ADVISE-01 on PostgreSQL 14 every advice makes the statement faster" {
     }
 }
 
+@tag("lab")
+test "ADVISE-01 on PostgreSQL 12 every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        advised_on_postgres("56512")
+    }
+}
+
+@tag("lab")
+test "ADVISE-01 on PostgreSQL 9.4 every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        advised_on_postgres("56504")
+    }
+}
+
 priv fn advised_on_mysql(port: str) needs { bloodql.db.Engines, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
     defer bloodql.db.Engines.close(s)
     for sql in [
-        "drop database if exists advise_test", "create database advise_test", "set session cte_max_recursion_depth = 1000000",
+        "drop database if exists advise_test", "create database advise_test", "set session {{maria max_recursive_iterations {{else}} cte_max_recursion_depth}} = 1000000",
         "create table advise_test.people (id int primary key, name varchar(50), email varchar(50), city varchar(50))",
         "insert into advise_test.people with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000) select i, concat('Person ', i), concat('P', i, '@example.com'), concat('city ', i % 200) from n",
         "create table advise_test.visits (id int primary key, person int, status varchar(10), total int, note varchar(50), at datetime)",
@@ -114,15 +129,19 @@ priv fn advised_on_mysql(port: str) needs { bloodql.db.Engines, std.sys.Stdio, s
         "analyze table advise_test.people", "analyze table advise_test.visits",
     ] { done(s, .Plain, sql) }
     let log = ""
-    proven(.MySql, s, "select id, person from advise_test.visits where person = 77", "Reads all 100,000 rows of visits to keep 5", "create index visits_person on advise_test.visits (person)", 10.0, mut log)
-    proven(.MySql, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 100,000 rows of visits to keep 100", "create index visits_status_total on advise_test.visits (status, total)", 5.0, mut log)
-    proven(.MySql, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 20,000 rows of people to keep 1", "create index people_lower_email on advise_test.people ((lower(email)))", 5.0, mut log)
-    proven(.MySql, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 100,000 rows to give the first 20", "create index visits_at on advise_test.visits (at)", 10.0, mut log)
-    proven(.MySql, s, "select id from advise_test.visits order by id limit 10 offset 80000", "Reads 80,000 rows only to skip them", "", 1.0, mut log)
-    proven(.MySql, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "create index visits_total on advise_test.visits (total)", 5.0, mut log)
+    let server = bloodql.lab_server(port)
+    let maria = bloodql.catalog.maria(server)
+    proven(.MySql, s, "select id, person from advise_test.visits where person = 77", "Reads all 100,000 rows of visits to keep 5", "create index visits_person on advise_test.visits (person)", 10.0, mut log, server)
+    proven(.MySql, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 100,000 rows of visits to keep 100", "create index visits_status_total on advise_test.visits (status, total)", 5.0, mut log, server)
+    proven(.MySql, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 20,000 rows of people to keep 1", if maria { "" } else { "create index people_lower_email on advise_test.people ((lower(email)))" }, 5.0, mut log, server)
+    proven(.MySql, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 100,000 rows to give the first 20", "create index visits_at on advise_test.visits (at)", 10.0, mut log, server)
+    proven(.MySql, s, "select id from advise_test.visits order by id limit 10 offset 80000", "Reads 80,000 rows only to skip them", "", 1.0, mut log, server)
+    proven(.MySql, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "create index visits_total on advise_test.visits (total)", 5.0, mut log, server)
+    // MySQL puts one side into a table in memory here, which is quick without an index.
+    if maria { proven(.MySql, s, "select count(*) from advise_test.people a join advise_test.people b on a.email = b.name where a.id < 2000", "Compares 1,999 rows with every row of people", "create index people_name on advise_test.people (name)", 5.0, mut log, server) }
     std.sys.Fs.write_atomic("/tmp/bloodql-advise-$port.txt", log) catch { _ => () }
     let sql = "select id from advise_test.people where id = 77"
-    let fine = titles(findings(.MySql, best_of(.MySql, s, sql), sql))
+    let fine = titles(findings(.MySql, best_of(.MySql, s, sql, server), sql, false, server))
     // Other tests read this server too, so nothing stays, whatever came out.
     done(s, .Plain, "drop database advise_test")
     assert !std.text.contains(log, "WRONG")
@@ -140,6 +159,27 @@ test "ADVISE-02 on MySQL 8.0 every advice makes the statement faster" {
 test "ADVISE-02 on MySQL 9 every advice makes the statement faster" {
     provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
         advised_on_mysql("56490")
+    }
+}
+
+@tag("lab")
+test "ADVISE-06 on MariaDB 10.6 every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        advised_on_mysql("56306")
+    }
+}
+
+@tag("lab")
+test "ADVISE-06 on MariaDB 11.8 every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        advised_on_mysql("56318")
+    }
+}
+
+@tag("lab")
+test "ADVISE-06 on MariaDB 13.1 every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        advised_on_mysql("56331")
     }
 }
 

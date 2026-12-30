@@ -21,17 +21,21 @@ pub struct Dial {
     pub source: str = ""
     /// A new value waits for the server to start again.
     pub waits: bool = false
+    /// MariaDB cannot keep a setting by itself, and some it only reads from its file.
+    pub global: bool = false
+    pub only_file: bool = false
     /// The value as it stands in a statement.
     pub raw: str = ""
 }
 
 pub fn ask(kind: bloodql.db.Kind) -> str {
     match kind {
-        .Postgres => "select name, setting, coalesce(unit, ''), boot_val, (source not in ('default', 'override', 'client', 'session') and setting is distinct from boot_val)::int::text, short_desc, coalesce(extra_desc, ''), category, context, coalesce(enumvals::text, case when vartype in ('integer', 'real') then min_val || ' to ' || max_val else vartype end), source, pending_restart::int::text from pg_catalog.pg_settings order by name"
+        .Postgres => "select name, setting, coalesce(unit, ''), boot_val, (source not in ('default', 'override', 'client', 'session') and setting is distinct from boot_val)::int::text, short_desc, coalesce(extra_desc, ''), category, context, coalesce(enumvals::text, case when vartype in ('integer', 'real') then min_val || ' to ' || max_val else vartype end), source, {{9.5 pending_restart::int::text {{else}} '0'}} from pg_catalog.pg_settings order by name"
         .SqlServer => "select name, convert(nvarchar(255), value_in_use), '', convert(nvarchar(255), value), case when convert(bigint, value) <> convert(bigint, value_in_use) then 1 else 0 end,
     description, '', 'Server', is_dynamic, concat(convert(nvarchar(100), minimum), ' to ', convert(nvarchar(100), maximum)), '',
     case when is_dynamic = 0 and convert(bigint, value) <> convert(bigint, value_in_use) then 1 else 0 end from sys.configurations order by name"
-        .MySql => "select g.variable_name, g.variable_value, '', null, if(i.variable_source in ('COMPILED'), 0, 1), '', '', '', '', if(i.max_value <> '0', concat(i.min_value, ' to ', i.max_value), ''), i.variable_source, 0 from performance_schema.global_variables g join performance_schema.variables_info i on i.variable_name = g.variable_name order by 1"
+        // A plugin that is not there leaves its settings without a value.
+        .MySql => "{{maria select lower(variable_name), global_value, '', default_value, if(global_value_origin in ('COMPILE-TIME', 'AUTO') or global_value <=> default_value, 0, 1), variable_comment, '', '', read_only, if(enum_value_list <> '', concat('{', enum_value_list, '}'), if(numeric_max_value is not null, concat(numeric_min_value, ' to ', numeric_max_value), '')), global_value_origin, 0 from information_schema.system_variables where global_value is not null order by 1 {{else}} select g.variable_name, g.variable_value, '', null, if(i.variable_source in ('COMPILED'), 0, 1), '', '', '', '', if(i.max_value <> '0', concat(i.min_value, ' to ', i.max_value), ''), i.variable_source, 0 from performance_schema.global_variables g join performance_schema.variables_info i on i.variable_name = g.variable_name order by 1}}"
         .ClickHouse => "select name, value, '', default, toString(changed and value <> default), description, '', 'The server', toString(changeable_without_restart), type, '', '0' from system.server_settings where not is_obsolete
 union all select name, value, '', default, toString(changed and value <> default), description, '', 'Queries', 'session', type, '', '0' from system.settings where not is_obsolete order by 1"
         .Trino => "show session"
@@ -171,7 +175,15 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Vec<Dial> {
                 d.usual = .None
                 d.when = if r[8].clone() == .Some("1") { "The setting can change while the server runs." } else { "Restart SQL Server to apply a change." }
             }
-            .MySql => {
+            .MySql => if d.about != "" {
+                // MariaDB explains its settings itself, and has other defaults.
+                for (n, _usual, about) in MINE { if n == name { d.about = about.clone() } }
+                d.only_file = r[8].clone() == .Some("YES")
+                d.global = true
+                d.when = if d.only_file { "It goes into the settings file, and counts after the server starts again." } else { "It can be changed while the server runs. It also has to go into the settings file to stay when the server starts again." }
+                d.source = match origin { "COMMAND-LINE" => "It was given when the server started.", "CONFIG" => "It is set in the settings file.", "SQL" => "It was changed since the server started.", "ENVIRONMENT" => "It comes from the environment of the server.", "AUTO" => "The server worked it out by itself.", _ => "" }
+                if std.text.starts_with(d.allowed, "{") { let list = d.allowed[1..d.allowed.len() - 1].clone(); d.allowed = "One of ${std.text.replace(list, ",", ", ")}" } else if d.allowed != "" { d.allowed = range_told(d.allowed, unit) }
+            } else {
                 for (n, usual, about) in MINE { if n == name { d.about = about.clone(); if usual != "" { d.usual = .Some(usual.clone()) } } }
                 if d.usual is .None { d.usual = session_usual(name) }
                 if !d.changed { d.usual = .Some(value.clone()) }
@@ -185,9 +197,20 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Vec<Dial> {
                 d.allowed = ""
             }
         }
+        if kind == .MySql { d.value = shorter(d.value); d.usual = match d.usual.clone() { .Some(x) => .Some(shorter(x)), .None => .None } }
         out.push(move d)
     }
     out
+}
+
+/// MySQL and MariaDB write every fraction with six digits, so ten seconds come as `10.000000`.
+priv fn shorter(value: str) -> str {
+    let .Some(dot) = (try std.text.find(value, ".")).ok() else { return value.clone() }
+    if value.len() - dot != 7 { return value.clone() }
+    let _ = std.num.parse_f64(value) catch { _ => return value.clone() }
+    let to = value.len()
+    while to > dot + 1 && value[to - 1..to] == "0" { to -= 1 }
+    value[0..if to == dot + 1 { dot } else { to }].clone()
 }
 
 /// The ones that show. The changed ones, unless somebody looks for one or wants all.
@@ -218,7 +241,7 @@ pub fn change(kind: bloodql.db.Kind, d: Dial) -> str {
     match kind {
         .Postgres => "alter system set ${d.name} = $value;\nselect pg_reload_conf();"
         .SqlServer => "exec sys.sp_configure ${bloodql.edits.literal(kind, .Some(d.name.clone()))}, $value;\nreconfigure;"
-        .MySql => "set persist ${d.name} = $value;"
+        .MySql => if d.only_file { "" } else { "set ${if d.global { "global" } else { "persist" }} ${d.name} = $value;" }
         .ClickHouse => "set ${d.name} = $value;"
         .Trino => "set session ${d.name} = ${if d.raw == "true" || d.raw == "false" { d.raw.clone() } else if std.text.starts_with(d.allowed, "array") || std.text.starts_with(d.allowed, "map") { "cast(json_parse(${bloodql.edits.literal(kind, .Some(d.raw.clone()))}) as ${d.allowed})" } else if d.allowed == "varchar" || d.allowed == "" { bloodql.edits.literal(kind, .Some(d.raw.clone())) } else { value.clone() }};"
         _ => "pragma ${d.name} = $value;"
@@ -252,6 +275,7 @@ priv fn range_told(range: str, unit: str) -> str {
 }
 
 test "DIALS-02 values read well and are found by name or meaning" {
+    for (given, short) in [("10.000000", "10"), ("0.000000", "0"), ("0.900000", "0.9"), ("0.015685", "0.015685"), ("8.4.123456", "8.4.123456"), ("ab.000000", "ab.000000"), ("100", "100"), ("", "")] { assert shorter(given) == short }
     assert told("16384", "8kB") == "128 MB" && told("1025", "kB") == "1025 kB" && told("-1", "kB") == "-1" && told("0", "ms") == "0"
     assert told("300", "s") == "5 minutes" && told("1", "min") == "1 minute" && told("1500", "ms") == "1500 ms" && told("64", "") == "64"
     assert plain_words("\nThe most memory.\n\n<Note>\nSee `ratio`.\n</Note>\n\n\nMore <mlockall> here\n") == "The most memory.\n\nSee ratio.\n\nMore <mlockall> here"

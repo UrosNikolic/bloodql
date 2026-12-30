@@ -20,16 +20,20 @@ OWNER = "backing_owner"
 
 def newest():
     """The newest PostgreSQL of the lab that the pg_dump of this computer can read."""
+    if lab.PG != "pg19":
+        return lab.PG
     have = int(re.search(r"(\d+)", subprocess.run(["pg_dump", "--version"], capture_output=True, text=True).stdout).group(1))
-    return max(n for n in (14, 15, 16, 17, 18, 19) if n <= have)
+    return f"pg{max(n for n in (14, 15, 16, 17, 18, 19) if n <= have)}"
 
 
 def sql(name, text, database=""):
     """Sends SQL to a server of the lab through its own client."""
     if name.startswith("pg"):
         ask = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database or "postgres"]
-    elif name.startswith("my"):
-        ask = ["mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])]
+        text = lab.words(text, name)
+    elif name.startswith(("my", "ma")):
+        text = lab.my_words(text)
+        ask = [lab.MY_CLIENT, "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])]
     else:
         ask = ["clickhouse", "client", "--password", lab.PASSWORD, "--multiquery"]
     done = subprocess.run(["docker", "exec", "-i", lab.ours(name), *ask], input=text, capture_output=True, text=True)
@@ -90,8 +94,8 @@ def clean(pg):
         for one in left(server, "pg"):
             sql(server, f"drop database {one} with (force)")
         sql(server, f"drop role if exists {OWNER}")
-    for one in left("my9", "my"):
-        sql("my9", f"drop database {one}")
+    for one in left(lab.MY, "my"):
+        sql(lab.MY, f"drop database {one}")
     for one in left("ch26", "ch"):
         sql("ch26", f"drop database {one} sync")
 
@@ -100,10 +104,10 @@ def settle(home, pg):
     env = arriving.settle(home)
     tools = f"{home}/mysql tools"
     os.mkdir(tools)
-    # Few computers have the MySQL client, so its program comes out of the lab's own server.
-    subprocess.run(["docker", "cp", "-q", f"{lab.ours('my9')}:/usr/bin/mysqldump", tools], check=True, capture_output=True)
+    # Few computers have the client of MySQL or MariaDB, so its program comes out of the lab's own server.
+    subprocess.run(["docker", "cp", "-q", f"{lab.ours(lab.MY)}:/usr/bin/{'mariadb-dump' if lab.MY_CLIENT == 'mariadb' else 'mysqldump'}", tools], check=True, capture_output=True)
     with open(f"{home}/config/connections.toml", "w") as f:
-        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]), "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", 56490, "root", D), ("ch", "clickhouse", 56426, "default", D)):
+        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]) if lab.PG == "pg19" else lab.PG_PORT, "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", lab.MY_PORT, "root", D), ("ch", "clickhouse", 56426, "default", D)):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
         for name, changes in (("lite", "ask"), ("shut", "never")):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nchanges = "{changes}"\nagents = "ask"\nfile = "{home}/lab.db"\n')
@@ -113,7 +117,7 @@ def settle(home, pg):
 
 
 def main():
-    pg = f"pg{newest()}"
+    pg = newest()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = settle(home, pg)
         person = arriving.Person(f"{home}/config")
@@ -178,16 +182,51 @@ def postgres(pg, ask, saved, check, home):
 
 
 def mysql(ask, saved, check, home):
-    sql("my9", MY)
-    want = sql("my9", MY_SUM, D)
+    sql(lab.MY, MY)
+    want = sql(lab.MY, MY_SUM, D)
     good, text = ask("back_up", "my")
     path = saved(text) if good else ""
     fine, _ = ask("restore_backup", "my", backup=path)
-    same = fine and sql("my9", MY_SUM, f"{D}_restored") == want
+    same = fine and sql(lab.MY, MY_SUM, f"{D}_restored") == want
     if same:
-        sql("my9", "delete from `Odd ``one`; delete from people limit 10", f"{D}_restored")
+        sql(lab.MY, "delete from `Odd ``one`; delete from people limit 10", f"{D}_restored")
     again, _ = ask("restore_backup", "my", backup=path, into=f"{D}_restored")
-    check("BACKUP-11", "MySQL there and back", good and same and again and sql("my9", MY_SUM, f"{D}_restored") == want)
+    check("BACKUP-11", "MySQL there and back", good and same and again and sql(lab.MY, MY_SUM, f"{D}_restored") == want)
+    if lab.MY_CLIENT == "mariadb":
+        maria(ask, saved, check)
+
+
+# What only MariaDB has. Its packages need the words of Oracle before 11.4, and rows of the past come back from 10.11 on.
+MARIA = """
+create table prices (id int primary key, price decimal(10, 2), size inet6, place point not null, spatial index (place)) with system versioning;
+insert into prices values (1, 10, '::1', point(1, 2)), (2, 20, null, point(3, 4)), (3, 30, '::3', point(5, 6));
+update prices set price = 11 where id = 1; delete from prices where id = 2;
+create table stays (room int, since date, until date, period for stay (since, until), unique (room, stay without overlaps));
+insert into stays values (1, '2026-01-01', '2026-02-01'), (1, '2026-02-01', '2026-03-01');
+create sequence tickets start with 500 increment by 5 nocache;
+select nextval(tickets);
+set sql_mode = 'ORACLE';
+delimiter //
+create package tools as function twice(n int) return int; end//
+create package body tools as function twice(n int) return int as begin return n * 2; end; end//
+delimiter ;
+set sql_mode = default;
+"""
+MARIA_SUM = """select id, price, size, st_astext(place) from prices order by id; select count(*), min(room) from stays; select nextval(tickets); set sql_mode = 'ORACLE'; select tools.twice(21); set sql_mode = default; select table_name, table_type from information_schema.tables where table_schema = database() order by 1; select routine_name, routine_type from information_schema.routines where routine_schema = database() order by 1, 2;"""
+
+
+def maria(ask, saved, check):
+    sql(lab.MY, MARIA, D)
+    past = "select id, price, row_start, row_end from prices for system_time all order by row_start, id"
+    want, was = sql(lab.MY, MARIA_SUM, D), sql(lab.MY, past, D)
+    good, text = ask("back_up", "my")
+    fine, why = ask("restore_backup", "my", backup=saved(text), into=f"{D}_own") if good else (False, text)
+    got = sql(lab.MY, MARIA_SUM.replace("(tickets)", "(tickets) - 5"), f"{D}_own") if fine else why
+    now = sql(lab.MY, past, f"{D}_own") if fine else ""
+    keeps = lab.MY not in ("ma106",)
+    if not (good and fine and got == want and (now == was) == keeps):
+        print("MARIA-09", good, fine, "\nwant", want, "\ngot", got, "\nwas", was, "\nnow", now)
+    check("MARIA-09", "Sequences, packages, periods and the rows of the past come back", good and fine and got == want and (now == was) == keeps)
 
 
 def clickhouse(ask, saved, check):
@@ -232,7 +271,7 @@ def refusals(pg, ask, saved, check, person, home):
     plain = glob.glob(f"{home}/**/Of sql*.sql", recursive=True)[0]
     before = left(pg, "pg")
     old, why = ask("back_up", "pg19")
-    fits = int(pg[2:]) >= 19 or (not old and "older than the server" in why)
+    fits = pg == "pg19" or (not old and "older than the server" in why)
     wrong = [ask("restore_backup", "lite", backup=archive), ask("restore_backup", "shut", backup=archive), ask("restore_backup", "pg", backup="/none.dump"), ask("back_up", "pg", what="half"), ask("back_up", "my", database="none"), ask("back_up", "lite", what="structure")]
     words = ("PostgreSQL", "never change", "no file", "one of everything", "no database called none", "cannot save that alone")
     quiet = len(person.seen) == asked

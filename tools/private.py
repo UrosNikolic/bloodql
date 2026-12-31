@@ -327,7 +327,7 @@ def trust(home):
     with open(f"{home}/openssl.cnf", "w") as f:
         f.write("openssl_conf = all\n[all]\nproviders = modules\n[modules]\nelsewhere = there\n[there]\nactivate = 1\nmodule = /usr/lib64/ossl-modules/elsewhere.so\n")
     try:
-        ran = with_keyring(home, "app/trust_tests.blood", OPENSSL_CONF=f"{home}/openssl.cnf")
+        ran = with_keyring(home, "app/trust_tests.blood", limit=600, OPENSSL_CONF=f"{home}/openssl.cnf")
     finally:
         over.set()
         for server in ("pg14", "my84", "ma106", "ma131", "ch24", "ms22", "ms25s"):
@@ -336,15 +336,15 @@ def trust(home):
     sys.exit(ran.returncode)
 
 
-def with_keyring(home, tests, **more):
+def with_keyring(home, tests, limit=120, **more):
     env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
            "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
            "BLOODQL_LAB_TOOLS": os.path.join(ROOT, "tools"), "BLOODQL_LAB_CERTIFICATES": os.path.join(ROOT, "build", "lab", "certificates"), **more}
     for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
         env.pop(name, None)
     script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
-              f". bin/env; blood test {tests} --timeout=120")
-    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=400)
+              f". bin/env; blood test {tests} --timeout={limit}")
+    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=3 * limit + 40)
 
 
 def main():

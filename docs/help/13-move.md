@@ -2,7 +2,7 @@
 
 ## Import
 
-Search for Import a file and choose it from the list, or paste its path. CSV, JSON, Excel, Parquet and SQL work. You see the columns and types before anything is written, and rows that do not fit are listed instead of stopping it. Rows that are there already can be left alone or updated.
+Search for Import a file and choose it from the list or with the folder in the field. CSV, JSON, Excel, Parquet and SQL work. You see the columns and types before anything is written, and rows that do not fit are listed instead of stopping it. Rows that are there already can be left alone or updated.
 
 ## Export
 

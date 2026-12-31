@@ -1,6 +1,6 @@
 # Work with DuckDB
 
-Open a `.duckdb` file from a terminal, from your file manager, or with Add a database. The first time, BloodQL offers DuckDB's own engine. It is one click and 28 MB, it comes straight from DuckDB, and it stays on this computer.
+Open a `.duckdb` file with Open a file under Add a database, from a terminal or from your file manager. The first time, BloodQL offers DuckDB's own engine. It is one click and 28 MB, it comes straight from DuckDB, and it stays on this computer.
 
 `bloodql get duckdb` brings it without the window, for agents and scripts.
 

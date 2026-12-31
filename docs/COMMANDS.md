@@ -10,7 +10,7 @@ A new command goes into the first table when it does something. The second table
 | --- | --- |
 | `list_connections` `get_connection` `test_connection` | Connections Connect Use Close Test |
 | `add_connection` `find_connections` | Gather Linked Link Twin |
-| `update_connection` | SetUp SaveForm Fill Choose Paint PaintForm IntoFolder WriteRule AddRule DropRule |
+| `update_connection` | SetUp SaveForm Fill Browse Choose Paint PaintForm IntoFolder WriteRule AddRule DropRule |
 | `export_connection` | Share |
 | `make_link` | CopyLink |
 | `remove_connection` | Forget |

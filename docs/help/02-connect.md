@@ -12,7 +12,7 @@ The Network page of a connection goes through SSH, with one or more servers on t
 
 ## DuckDB
 
-Choose DuckDB and give the path of the file. The first time BloodQL offers DuckDB's own engine, which is one click. Work with DuckDB has the rest.
+Press Add a database, then Open a file. The first time BloodQL offers DuckDB's own engine, which is one click. Work with DuckDB has the rest.
 
 ## MariaDB
 

@@ -1,0 +1,104 @@
+/// Picking a file in the window of the system.
+namespace bloodql
+
+/// The window of the system that is open for a field, and the session that waits for it.
+pub struct Browsing { pub session: u64, pub slot: Slot }
+
+/// What SQLite and DuckDB files are usually called.
+const DATABASES: str = "Databases|db sqlite sqlite3 db3 s3db duckdb ddb"
+
+/// What the files are that a field usually wants, with their endings. A dot alone shows hidden ones too, since keys live there.
+fn usual_files(s: State, slot: Slot) -> str {
+    match slot {
+        .OpenFile => DATABASES.clone()
+        .File => if s.form is .Some(f) { if f.c.kind == .DuckDb { "DuckDB|duckdb ddb db" } else { "SQLite|db sqlite sqlite3 db3 s3db" } } else { "" }
+        .Ca | .ServerCertificate | .Certificate => "Certificates|pem crt cer der"
+        .SshKey | .CertificateKey => "."
+        _ => ""
+    }
+}
+
+/// What stands in the field now, so the window opens where that is.
+fn browsed_now(s: State, slot: Slot) -> str {
+    if slot == .SendPath { return if s.send is .Some(m) { m.path.clone() } else { "" } }
+    if slot == .BringPath { return if s.bring is .Some(b) { b.path.clone() } else { "" } }
+    if slot == .BackPath || slot == .BackTools { return if s.backing is .Some(b) { if slot == .BackPath { b.path.clone() } else { b.tools.clone() } } else { "" } }
+    let .Some(f) = s.form else { return "" }
+    match slot {
+        .File => f.c.file.clone()
+        .SshKey => if f.c.ssh_key == "" { "~/.ssh/" } else { f.c.ssh_key.clone() }
+        .Ca => f.c.ca.clone()
+        .ServerCertificate => f.c.server_certificate.clone()
+        .Certificate => f.c.certificate.clone()
+        .CertificateKey => f.c.key.clone()
+        _ => ""
+    }
+}
+
+/// Whether the sheet with this field is still open.
+fn browsed_for(s: State, slot: Slot) -> bool {
+    match slot {
+        .SendPath => s.send is .Some(_)
+        .OpenFile => s.sheet
+        .BringPath => s.bring is .Some(_)
+        .BackPath | .BackTools => s.backing is .Some(_)
+        _ => s.form is .Some(_)
+    }
+}
+
+/// The folder and the name in a path.
+fn parted(path: str) -> (str, str) {
+    let at = std.text.rfind(path, "/") catch { _ => return ("", path.clone()) }
+    (if at == 0 { "/" } else { path[0..at].clone() }, path[at + 1..path.len()].clone())
+}
+
+/// Where to look first when the field is empty. Databases are often beside each other.
+fn usual_place(s: State, slot: Slot) -> str {
+    if slot == .OpenFile || slot == .File {
+        for c in s.connections { if c.is_file() && c.ssh == "" && c.file != "" { let (folder, _) = parted(c.file); if folder != "" { return folder.clone() } } }
+    }
+    "~"
+}
+
+/// Opens the window of the system in which a person picks a file. The window of BloodQL goes on meanwhile.
+fn browse(mut s: State, slot: Slot) needs { bloodql.db.Engines } {
+    if s.browsing is .Some(_) { tell(mut s, "The window for picking a file is open already"); return }
+    let what = match slot { .SendPath | .BackPath => "save", .BackTools => "folder", _ => "open" }
+    let now = browsed_now(s, slot)
+    let (folder, name) = if slot == .BackTools { (now.clone(), "") } else { parted(now) }
+    if folder == "" { folder = usual_place(s, slot) }
+    let title = match slot { .SendPath => "Save as", .BackPath => "Save the backup as", .BackTools => "Choose the folder", .BringPath => "Choose a file", .File | .OpenFile => "Open a database", .SshKey | .CertificateKey => "Choose a key", _ => "Choose a certificate" }
+    let session = bloodql.db.Engines.open(bloodql.db.Kind.Pick.number(), "", "", "", "", "")
+    let sent = bloodql.db.run(session, 1, .Plain, 0, [bloodql.db.Statement { sql: what.clone(), values: [.Some(title), .Some(move folder), .Some(move name), .Some(usual_files(s, slot)), .Some(if what == "save" { "Save" } else if slot == .File || slot == .OpenFile { "Open" } else { "Choose" })] }])
+    if !sent { bloodql.db.Engines.close(session); tell(mut s, "The window for picking a file could not be opened"); return }
+    s.browsing = .Some(Browsing { session, slot })
+}
+
+fn browse_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(b) = s.browsing else { return }
+    let slot = b.slot
+    s.browsing = .None
+    bloodql.db.Engines.close(done.session)
+    if done.status != .Ok { tell(mut s, done.failure.message.clone()); return }
+    // Whoever closes the window without a choice keeps what was there.
+    if done.rows == 0 || !browsed_for(s, slot) { return }
+    let .Some(path) = bloodql.db.cell(done.handle, 0, 0) else { return }
+    // A database opens right away, and that waits for the end of this round.
+    if slot == .OpenFile { s.picked = move path; return }
+    let _ = fill_in(mut s, slot, path)
+}
+
+/// The window of the system closes with the sheet that asked for it.
+fn browse_ends(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(b) = s.browsing else { return }
+    if browsed_for(s, b.slot) { return }
+    bloodql.db.Engines.close(b.session)
+    s.browsing = .None
+}
+
+/// Puts a text into the field it belongs to, in whichever sheet is open. Says whether that was all.
+fn fill_in(mut s: State, slot: Slot, text: str) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if asker_filled(mut s, slot, text) { return true }
+    if s.gather is .Some(old) { let g = old.clone(); if slot == .GatherWords { g.words = unmask(g.words, text) } else { g.path = pasted_path(text); g.locked = false; g.words = "" }; g.said = ""; s.gather = .Some(move g) } else if s.backing is .Some(_) { backup_filled(mut s, slot, text) } else if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
+    false
+}

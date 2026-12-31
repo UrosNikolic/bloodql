@@ -45,6 +45,16 @@ static id text_of(const char *text) {
 static void set_text(id to, const char *name, const char *text) { ((void (*)(id, SEL, id))objc_msgSend)(to, sel_registerName(name), text_of(text)); }
 static void set_flag(id to, const char *name, bool on) { ((void (*)(id, SEL, BOOL))objc_msgSend)(to, sel_registerName(name), on ? YES : NO); }
 
+// The path as a person would type it. A Mac gives the accents of a name as letters of their own, and then one file would have two paths.
+static char *path_of(id url, bool new) {
+    id text = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path")), sel_registerName("precomposedStringWithCanonicalMapping"));
+    const char *typed = text ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+    // Some disks of other systems know the file only by the letters it was given with.
+    if (typed && (new || access(typed, F_OK) == 0)) return strdup(typed);
+    const char *given = ((const char *(*)(id, SEL))objc_msgSend)(url, sel_registerName("fileSystemRepresentation"));
+    return given ? strdup(given) : NULL;
+}
+
 // Every window of a Mac belongs to its first thread.
 static void show(void *arg) {
     Panel *p = arg;
@@ -69,8 +79,7 @@ static void show(void *arg) {
     void (^answer)(long) = ^(long code) {
         if (code == 1) {
             id url = ((id (*)(id, SEL))objc_msgSend)(p->panel, sel_registerName("URL"));
-            const char *path = url ? ((const char *(*)(id, SEL))objc_msgSend)(url, sel_registerName("fileSystemRepresentation")) : NULL;
-            if (path) p->path = strdup(path);
+            if (url) p->path = path_of(url, save);
         }
         ((void (*)(id, SEL))objc_msgSend)(p->panel, sel_registerName("release"));
         p->panel = NULL;

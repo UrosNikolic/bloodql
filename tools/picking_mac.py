@@ -66,7 +66,7 @@ def keys(line):
 
 
 def what_is_there():
-    return "; ".join(name or value for _, name, value in parts() if name or value)[:900]
+    return "; ".join(" = ".join(x for x in part[1:] if x) for part in parts() if any(part[1:]))[:1400]
 
 
 def picture(name):
@@ -74,8 +74,8 @@ def picture(name):
 
 
 def panel():
-    """Whether the window of the Mac is open. Its Cancel is the only one there is."""
-    return any(role == "AXButton" and name == "Cancel" for role, name, _ in parts())
+    """Whether the window of the Mac is open. It is a window of its own, beside the one of BloodQL."""
+    return any(role == "AXWindow" and name != "BloodQL" for role, name, _ in parts())
 
 
 def pick(path):
@@ -162,7 +162,7 @@ def walk(folder, place):
     opened = until(panel)
     picture("picking-save")
     press("Save")
-    check("CONN-41", "The window for saving starts with the name that stands there", opened and until(lambda: not panel()) and sees("/notes.csv"), what_is_there())
+    check("CONN-41", "The window for saving starts with the name that stands there", opened and until(lambda: not panel()) and sees(f"{folder}/home/notes.csv"), what_is_there())
     check("CONN-41", "BloodQL is still there", subprocess.run(["pgrep", "-x", "BloodQL"], capture_output=True).returncode == 0)
     saved = kept(folder)
     check("CONN-41", "What was chosen is kept once", saved.count(f'file = "{place}/shop.db"') == 1 and "letter" not in saved, saved)

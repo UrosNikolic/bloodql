@@ -21,6 +21,23 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PHRASE = "lab phrase"
 
 
+# What a computer with an old system has, and which server of the lab brings that library along.
+OLD_SQLITE = {"old331": "ms19", "old334": "my84", "old337": "ms22"}
+
+
+def old_sqlite(home, name):
+    """A folder from which Python takes the old SQLite of a server in the lab."""
+    import lab
+    folder = f"{home}/{name}-python"
+    os.mkdir(folder)
+    server = lab.ours(OLD_SQLITE[name])
+    there = lab.docker("exec", server, "sh", "-c", "ls /usr/lib64/libsqlite3.so.0 /usr/lib/x86_64-linux-gnu/libsqlite3.so.0 2>/dev/null; true").stdout.split()[0]
+    lab.docker("cp", "-L", f"{server}:{there}", f"{folder}/old.so")
+    with open(f"{folder}/_sqlite3.py", "w") as f:
+        f.write(f"__file__ = '{folder}/old.so'\n")
+    return folder
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -62,19 +79,22 @@ def killed_with_the_app(home):
 @contextlib.contextmanager
 def ssh_server(home):
     """An SSH server that only this run can use, and an `ssh` of its own in `home`/bin that knows it under a few names."""
-    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE), ("bare", ""), ("carried", "")):
+    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE), ("bare", ""), ("carried", ""), *((old, "") for old in OLD_SQLITE)):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", phrase, "-f", f"{home}/{key}"], check=True)
     port = free_port()
     allowed = "".join(open(f"{home}/{key}.pub").read() for key in ("person", "locked", "carried"))
     # Whoever comes with this key finds a computer without Python.
     allowed += 'command="echo sh: python3: not found >&2; exit 127" ' + open(f"{home}/bare.pub").read()
+    # And with one of these a computer whose SQLite is some years old.
+    for key in OLD_SQLITE:
+        allowed += f'environment="PYTHONPATH={old_sqlite(home, key)}" ' + open(f"{home}/{key}.pub").read()
     with open(f"{home}/host.pub") as f:
         host = f.read()
     files = {
         "allowed": allowed,
         "known": f"[127.0.0.1]:{port} {host}",
         "server": f"Port {port}\nListenAddress 127.0.0.1\nHostKey {home}/host\nAuthorizedKeysFile {home}/allowed\n"
-                  f"StrictModes no\nUsePAM no\nPasswordAuthentication no\nPidFile none\nLogLevel ERROR\n",
+                  f"StrictModes no\nUsePAM no\nPasswordAuthentication no\nPermitUserEnvironment yes\nPidFile none\nLogLevel ERROR\n",
         "config": f"Host bloodql-lab bloodql-code\n HostName 127.0.0.1\n Port {port}\n"
                   f"Host bloodql-refused\n HostName 127.0.0.1\n Port 1\n"
                   f"Host bloodql-locked\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/locked\n"
@@ -83,7 +103,8 @@ def ssh_server(home):
                   f"Host slow\n HostName 127.0.0.1\n Port {port}\n ProxyCommand python3 {ROOT}/tools/slow_line.py %h %p 40\n"
                   f"Host bare\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/bare\n"
                   f"Host carried\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/carried.pub\n IdentityAgent SSH_AUTH_SOCK\n"
-                  f"Host * !bloodql-locked !bare !carried\n IdentityFile {home}/person\n"
+                  + "".join(f"Host {key}\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/{key}\n" for key in OLD_SQLITE) +
+                  f"Host * !bloodql-locked !bare !carried{''.join(f' !{key}' for key in OLD_SQLITE)}\n IdentityFile {home}/person\n"
                   f"Host *\n IdentitiesOnly yes\n IdentityAgent none\n StrictHostKeyChecking ask\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
     }
     for name, text in files.items():
@@ -188,6 +209,12 @@ def far(home):
                    "create table kinds (a integer, b REAL, c TEXT, d BLOB, e DECIMAL(10,2), f, g boolean);"
                    "insert into kinds values (1, 1.5, 'x', x'deadbeef', 12.30, null, 1), (-9223372036854775808, 0.1, 'naïve ☂', x'', '1e5', 'mixed', 0), (null, null, null, null, null, null, null), ('text', 'text', 5, 5, 5, 5.0, 5);"
                    "create table \"Ünïcode täble\" (\"a b\" text); insert into \"Ünïcode täble\" values ('ok');",
+        "old.db": "create table people (id integer primary key, name text not null unique, born date, boss int references people(id), check (name <> ''));"
+                  "create table visits (person int references people(id) on delete cascade, day date, note text default 'none', primary key (person, day)) without rowid;"
+                  "create index visits_day on visits (day desc); create index some on people (born) where born is not null; create view adults as select name from people where born < '2008-01-01';"
+                  "create trigger tidy after delete on people begin delete from visits where person = old.id; end;"
+                  "create virtual table notes using fts5(words); insert into notes values ('red tulips'); create table notes_old (words text);"
+                  "create table \"odd 'name\" (\"a b\" text); insert into people values (1, 'Ann', '1990-01-01', null), (2, 'Bob', '2010-01-01', 1); insert into visits values (1, '2026-01-01', 'a');",
         "edit.db": "create table t (id integer primary key, v text); insert into t values (1, 'one'), (2, 'two');",
     }
     many = "create table t (id integer primary key, v text); with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000) insert into t select i, 'row ' || i || hex(randomblob(40)) from n;"
@@ -234,12 +261,12 @@ def far(home):
     sys.exit(ran.returncode)
 
 
-def ends_soon(home):
-    """A certificate for the server that ends in a few seconds. Gives its name from where the others are."""
+def ends_soon(home, seconds):
+    """A certificate for the server that ends in so many seconds. Gives its name from where the others are."""
     others = os.path.join(ROOT, "build", "lab", "certificates")
     with open(f"{home}/brief.ext", "w") as f:
         f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
-    until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 4))
+    until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + seconds))
     for words in (["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=brief", "-keyout", "brief.key", "-out", "brief.csr"],
                   ["x509", "-req", "-in", "brief.csr", "-CA", f"{others}/ca.crt", "-CAkey", f"{others}/ca.key", "-set_serial", "8", "-not_before", "20240101000000Z", "-not_after", until, "-extfile", "brief.ext", "-out", "brief.crt"]):
         subprocess.run(["openssl", *words], check=True, capture_output=True, cwd=home)
@@ -269,13 +296,21 @@ def trust(home):
                     break
             else:
                 raise RuntimeError(f"pg14 did not change to {what}")
+        elif lab.is_mysql(server) and what == "expired":
+            # MySQL refuses to take one that is over already, so it gets one that ends right after. On a busy disk that can be too soon.
+            for seconds in (4, 15, 60):
+                ends = time.time() + seconds + 1
+                try:
+                    lab.use_certificate(server, ends_soon(home, seconds))
+                    break
+                except (lab.Refused, subprocess.CalledProcessError):
+                    if seconds == 60:
+                        raise
+            time.sleep(max(0, ends - time.time()))
         else:
-            if lab.is_mysql(server) and what == "expired":
-                # MySQL refuses to take one that is over already, so it gets one that ends right after.
-                what = ends_soon(home)
             lab.use_certificate(server, what)
         # A reload is only asked for, and takes a moment to arrive.
-        time.sleep(5 if what.endswith("brief") else 0.5)
+        time.sleep(0.5)
         os.unlink(f"{home}/{asked}")
 
     def swaps():
@@ -300,7 +335,7 @@ def trust(home):
     with open(f"{home}/openssl.cnf", "w") as f:
         f.write("openssl_conf = all\n[all]\nproviders = modules\n[modules]\nelsewhere = there\n[there]\nactivate = 1\nmodule = /usr/lib64/ossl-modules/elsewhere.so\n")
     try:
-        ran = with_keyring(home, "app/trust_tests.blood", OPENSSL_CONF=f"{home}/openssl.cnf")
+        ran = with_keyring(home, "app/trust_tests.blood", limit=600, OPENSSL_CONF=f"{home}/openssl.cnf")
     finally:
         over.set()
         for server in ("pg14", "my84", "ma106", "ma131", "ch24", "ms22", "ms25s"):
@@ -309,15 +344,15 @@ def trust(home):
     sys.exit(ran.returncode)
 
 
-def with_keyring(home, tests, **more):
+def with_keyring(home, tests, limit=120, **more):
     env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
            "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
            "BLOODQL_LAB_TOOLS": os.path.join(ROOT, "tools"), "BLOODQL_LAB_CERTIFICATES": os.path.join(ROOT, "build", "lab", "certificates"), **more}
     for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
         env.pop(name, None)
     script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
-              f". bin/env; blood test {tests} --timeout=120")
-    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=400)
+              f". bin/env; blood test {tests} --timeout={limit}")
+    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=3 * limit + 40)
 
 
 def main():

@@ -210,7 +210,7 @@ static bool rebuild(Lite *db, const Statement *st, Result *r) {
     char *names = NULL;
     LiteStmt *stmt = NULL;
     sqlite3_str *after = sqlite3_str_new(NULL);
-    char *ask = sqlite3_mprintf("SELECT sql FROM sqlite_schema WHERE tbl_name = %Q AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, rowid", table);
+    char *ask = sqlite3_mprintf("SELECT sql FROM sqlite_master WHERE tbl_name = %Q AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, rowid", table);
     bool ok = ask && lite_prepare(db, ask, &stmt, NULL) == SQLITE_OK;
     while (ok && lite_step(stmt, 1) == SQLITE_ROW) { size_t n; sqlite3_str_appendf(after, "%s;\n", lite_text(stmt, 0, &n)); }
     lite_finalize(stmt);

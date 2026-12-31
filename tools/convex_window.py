@@ -254,7 +254,10 @@ def only_reading(lab):
             for page, names in (("Variables", ["New variable"]), ("Backups", ["New backup"]), ("Deployment", ["Pause"])):
                 h.press(page, True)
                 h.until(lambda: "Refresh" in h.words(), SLOW)
-                time.sleep(1.2)
+                if who == "full":
+                    h.until(lambda: w.has(*names), SLOW)
+                else:
+                    time.sleep(1.2)
                 got += w.has(*names)
                 h.look(f"{who}-{page}")
                 if page == "Variables" and h.sees("WINDOW_SHOP", SLOW) and w.click("WINDOW_SHOP, "):
@@ -302,11 +305,13 @@ def in_steps(lab):
         h.press("Queries", True)
         time.sleep(1)
         w.query("update products set price = 1 where name = 'Product 1';\nupdate products set price = 2 where name = 'Product 2'", 2, every=True)
+        h.until(lambda: "Run these 2 statements?" in h.words(), SLOW)
         two = h.words()
         h.look("steps-editor")
         w.keys("-k", "Escape", wait=0.5)
         told("CONVEX-45", "Two changes in the editor say it, too", "stay" in two, two[-500:])
         w.query("update products set price = 1 where name = 'Product 1'", 2)
+        h.until(lambda: "Run this change" in h.words(), SLOW)
         one = h.words()
         w.keys("-k", "Escape", wait=0.5)
         told("CONVEX-45", "One update does not", "Run this change" in one and "stay" not in one, one[-500:])

@@ -310,7 +310,7 @@ def use_certificate(name, which):
             docker("start", full)
             wait_until_ready(name)
             # It answers before it has read its databases again, and with a bad certificate only its own log can be asked.
-            until = time.time() + 25
+            until = time.time() + 150
             while time.time() < until and "Recovery is complete" not in log(full, begun):
                 time.sleep(0.2)
         return

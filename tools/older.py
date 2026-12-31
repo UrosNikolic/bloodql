@@ -1,6 +1,6 @@
 """Opens the folder of every version that people have with the one that is here, and goes back again. Nothing may be lost.
 
-    python3 tools/older.py            every version that has a tag
+    python3 tools/older.py            every version that has a tag and came out
     python3 tools/older.py 0.9.4      only this one
 """
 import concurrent.futures
@@ -50,6 +50,9 @@ ssh = "ana@jump.example.com"
 """
 SCHEDULE = '[[schedule]]\nid = "a1"\nconnection = "shop"\nquery = "Reports/People"\nminute = "0"\nhour = "9"\nday = "*"\nmonth = "*"\nweekday = "1-5"\n'
 WANTED = {"theme": '"catppuccin-mocha"', "follow": "false", "rows": "500", "motion": "false", "vim": "true", "log_days": "30", "sql_wide": "90"}
+
+# Versions with a tag that nobody ever got.
+NEVER_OUT = {"1.4.0"}
 
 
 def package(version):
@@ -191,7 +194,7 @@ def there_and_back(version):
 def main():
     updates.package()
     tags = subprocess.run(["git", "tag", "--list", "v*"], cwd=ROOT, capture_output=True, text=True).stdout.split()
-    list_of = sys.argv[1:] or sorted((t[1:] for t in tags if "-" not in t), key=lambda v: [int(x) for x in v.split(".")])
+    list_of = sys.argv[1:] or sorted((t[1:] for t in tags if "-" not in t and t[1:] not in NEVER_OUT), key=lambda v: [int(x) for x in v.split(".")])
     if not list_of:
         updates.check("APP-08", "There are older versions to try", False)
     # The newest tag comes before its files do. Every other version has to be there.

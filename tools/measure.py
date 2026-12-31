@@ -13772,7 +13772,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, without_a_title_bar), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),

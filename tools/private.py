@@ -261,12 +261,12 @@ def far(home):
     sys.exit(ran.returncode)
 
 
-def ends_soon(home):
-    """A certificate for the server that ends in a few seconds. Gives its name from where the others are."""
+def ends_soon(home, seconds):
+    """A certificate for the server that ends in so many seconds. Gives its name from where the others are."""
     others = os.path.join(ROOT, "build", "lab", "certificates")
     with open(f"{home}/brief.ext", "w") as f:
         f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
-    until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 4))
+    until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + seconds))
     for words in (["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=brief", "-keyout", "brief.key", "-out", "brief.csr"],
                   ["x509", "-req", "-in", "brief.csr", "-CA", f"{others}/ca.crt", "-CAkey", f"{others}/ca.key", "-set_serial", "8", "-not_before", "20240101000000Z", "-not_after", until, "-extfile", "brief.ext", "-out", "brief.crt"]):
         subprocess.run(["openssl", *words], check=True, capture_output=True, cwd=home)
@@ -296,13 +296,21 @@ def trust(home):
                     break
             else:
                 raise RuntimeError(f"pg14 did not change to {what}")
+        elif lab.is_mysql(server) and what == "expired":
+            # MySQL refuses to take one that is over already, so it gets one that ends right after. On a busy disk that can be too soon.
+            for seconds in (4, 15, 60):
+                ends = time.time() + seconds + 1
+                try:
+                    lab.use_certificate(server, ends_soon(home, seconds))
+                    break
+                except (lab.Refused, subprocess.CalledProcessError):
+                    if seconds == 60:
+                        raise
+            time.sleep(max(0, ends - time.time()))
         else:
-            if lab.is_mysql(server) and what == "expired":
-                # MySQL refuses to take one that is over already, so it gets one that ends right after.
-                what = ends_soon(home)
             lab.use_certificate(server, what)
         # A reload is only asked for, and takes a moment to arrive.
-        time.sleep(5 if what.endswith("brief") else 0.5)
+        time.sleep(0.5)
         os.unlink(f"{home}/{asked}")
 
     def swaps():

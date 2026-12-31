@@ -468,10 +468,37 @@ static bool simple(Conn *c, Result *r, const char *sql) {
     return true;
 }
 
+// A proxy such as ProxySQL greets for the server behind it, as some MySQL. Only the server itself can say that it is MariaDB.
+static bool ask_who(Conn *c) {
+    if (c->maria) return true;
+    if (!command(c, "SELECT VERSION()", 16) || !receive(c)) return false;
+    if (kind(c) == 0xff || kind(c) == 0) return true;
+    // The column, the end of the columns where the server still sends one, the row, and the end.
+    if (!receive(c) || !receive(c)) return false;
+    if (kind(c) == 0xfe && c->len < 9 && !receive(c)) return false;
+    if (kind(c) == 0xff) return true;
+    Cursor p = packet(c);
+    bool null = false;
+    uint64_t n = counted(&p, &null);
+    const char *said = null ? NULL : bytes(&p, n);
+    if (said && !p.bad && n < sizeof c->version && memmem(said, n, "MariaDB", 7)) {
+        memcpy(c->version, said, n);
+        c->version[n] = 0;
+        c->maria = true;
+        c->number = mysql_number(c->version, true);
+    }
+    return receive(c);
+}
+
 static bool mysql_open(Session *s, Result *r) {
     Conn *c = join(s, NULL, false, r);
     if (!c) return false;
     if (!simple(c, r, "SET NAMES utf8mb4")) {
+        hang_up(c);
+        return false;
+    }
+    if (!ask_who(c)) {
+        lost(c, r);
         hang_up(c);
         return false;
     }

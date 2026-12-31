@@ -37,7 +37,7 @@ def library():
 
 P, I, L, S = C.c_void_p, C.c_int, C.c_int64, C.c_char_p
 CALLS = {
-    "open_v2": (I, S, C.POINTER(P), I, S), "close_v2": (I, P), "exec": (I, P, S, P, P, P), "errmsg": (S, P), "errcode": (I, P),
+    "open_v2": (I, S, C.POINTER(P), I, S), "close_v2": (I, P), "exec": (I, P, S, P, P, P), "errmsg": (S, P), "errcode": (I, P), "libversion_number": (I,),
     "extended_errcode": (I, P), "error_offset": (I, P), "busy_timeout": (I, P, I), "get_autocommit": (I, P), "total_changes": (I, P),
     "total_changes64": (L, P), "interrupt": (None, P), "limit": (I, P, I, I), "prepare_v2": (I, P, P, I, C.POINTER(P), C.POINTER(P)),
     "finalize": (I, P), "reset": (I, P), "step": (I, P), "stmt_readonly": (I, P), "column_count": (I, P), "column_name": (S, P, I),
@@ -59,6 +59,15 @@ class Lite:
                 call.restype, call.argtypes = gives, takes
             setattr(self, name, call)
 
+
+# SQLite tells what a file holds in this way only since 3.37. For an older one this stands in, on this connection alone
+# and never in the file. A table without row ids is one whose main key has no row id behind it.
+TABLES = b"""create temp view pragma_table_list as select 'main' as schema, m.name as name, case when m.type = 'view' then 'view'
+when m.sql like 'create virtual%' then 'virtual' when exists (select 1 from main.sqlite_master v where v.type = 'table'
+and v.sql like 'create virtual%' and substr(m.name, 1, length(v.name) + 1) = v.name || '_' and substr(m.name, length(v.name) + 2) in ('content', 'segments',
+'segdir', 'docsize', 'stat', 'data', 'idx', 'config', 'node', 'rowid', 'parent')) then 'shadow' else 'table' end as type, null as ncol,
+exists (select 1 from pragma_index_list(m.name) l where l.origin = 'pk' and not exists (select 1 from pragma_index_xinfo(l.name) where cid = -1)) as wr,
+0 as strict from main.sqlite_master m where m.type in ('table', 'view')"""
 
 out = sys.stdout.buffer
 mouth = threading.Lock()
@@ -181,6 +190,8 @@ class Seat(threading.Thread):
         if rc == OK:
             lite.busy_timeout(db, 5000)
             rc = lite.exec(db, b"SELECT count(*) FROM sqlite_master", None, None, None)
+            if rc == OK and lite.libversion_number() < 3037000:
+                lite.exec(db, TABLES, None, None, None)
         said = self.state(rc)
         if rc != OK:
             self.close()

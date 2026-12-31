@@ -65,6 +65,10 @@ def keys(line):
     time.sleep(0.7)
 
 
+def what_is_there():
+    return "; ".join(name or value for _, name, value in parts() if name or value)[:900]
+
+
 def picture(name):
     subprocess.run(["screencapture", "-x", f"{PICTURES}/{name}.png"], capture_output=True)
 
@@ -82,8 +86,8 @@ def pick(path):
     keys('keystroke "v" using {command down}')
     keys("key code 36")
     time.sleep(1)
-    keys("key code 36")
-    return until(lambda: not panel())
+    # The file is chosen now, and its button is pressed like any other.
+    return press("Open") and until(lambda: not panel())
 
 
 def main():
@@ -123,42 +127,42 @@ def walk(folder, place):
     press("Open a file")
     opened = until(panel, 20)
     picture("picking-open")
-    check("CONN-41", "Open a file opens the window of the Mac", opened, parts()[:60])
+    check("CONN-41", "Open a file opens the window of the Mac", opened, what_is_there())
     if not opened:
         return
     keys("key code 53")
-    check("CONN-41", "Leaving it changes nothing", until(lambda: not panel()) and sees("Paste a database link"), parts()[:60])
+    check("CONN-41", "Leaving it changes nothing", until(lambda: not panel()) and sees("Paste a database link"), what_is_there())
 
     press("Open a file")
     until(panel)
-    check("CONN-41", "A chosen database opens", pick(f"{place}/shop.db") and sees("first"), parts()[:60])
+    check("CONN-41", "A chosen database opens", pick(f"{place}/shop.db") and sees("first"), what_is_there())
     picture("picking-opened")
 
     press("shop, Local")
     press("Add a database")
     press("Open a file")
     until(panel)
-    check("CONN-41", "A letter is refused by its name", pick(f"{place}/letter.txt") and sees("letter.txt is no SQLite or DuckDB file"), parts()[:60])
+    check("CONN-41", "A letter is refused by its name", pick(f"{place}/letter.txt") and sees("letter.txt is no SQLite or DuckDB file"), what_is_there())
     picture("picking-refused")
 
     press("Set up by hand")
     press("SQLite")
     press("Choose a file")
     until(panel)
-    check("CONN-41", "The button in a field puts the path there", pick(f"{place}/no ending") and sees(f"{place}/no ending"), parts()[:60])
+    check("CONN-41", "The button in a field puts the path there", pick(f"{place}/no ending") and sees(f"{place}/no ending"), what_is_there())
     picture("picking-field")
     press("Choose a file")
     opened = until(panel)
     press("Back")
-    check("CONN-41", "The window goes with the form that asked for it", opened and until(lambda: not panel()), parts()[:60])
+    check("CONN-41", "The window goes with the form that asked for it", opened and until(lambda: not panel()), what_is_there())
 
     press("Close")
     press("Export")
     press("Choose where to save")
     opened = until(panel)
     picture("picking-save")
-    keys("key code 36")
-    check("CONN-41", "The window for saving starts with the name that stands there", opened and until(lambda: not panel()) and sees("/notes.csv"), parts()[:60])
+    press("Save")
+    check("CONN-41", "The window for saving starts with the name that stands there", opened and until(lambda: not panel()) and sees("/notes.csv"), what_is_there())
     check("CONN-41", "BloodQL is still there", subprocess.run(["pgrep", "-x", "BloodQL"], capture_output=True).returncode == 0)
     saved = kept(folder)
     check("CONN-41", "What was chosen is kept once", saved.count(f'file = "{place}/shop.db"') == 1 and "letter" not in saved, saved)

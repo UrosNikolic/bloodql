@@ -1812,7 +1812,7 @@ def connection_form(display, mouse, system, env):
         add()
         click(720, 472)
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
-        click(490, 517)
+        click(584, 517)
         before = picture("form")
         click(503, 658, 1.2)
         refused = picture("form-refused")
@@ -1905,7 +1905,7 @@ def share_page(display, mouse, system, env):
             f.write("")
         time.sleep(1.2)
         look("share-none")
-        click(616, 517, 1.0)
+        click(713, 517, 1.0)
         subprocess.run(["wtype", "-s", "150", "--", out], env=display.env, check=True)
         time.sleep(0.4)
         display.keys("Return")
@@ -5260,7 +5260,7 @@ def gather(display, mouse, system, env):
         copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
         confirm("LINK-07", "The menu of a saved connection copies its link without the password", copied == f"postgres://postgres@127.0.0.1:{lab.SERVERS['pg18'][0]}/postgres", copied.replace(lab.PASSWORD, "PASSWORD"))
         count = len(saved())
-        mouse.click(616, 756)
+        mouse.click(713, 756)
         time.sleep(0.8)
         picture("gathered-again")
         # Only Storefront is left, which was not ticked the first time.
@@ -11482,6 +11482,42 @@ def long_script(display, mouse, system, env):
         h.close()
 
 
+def long_history(display, mouse, system, env):
+    """The window comes back on the queries, with a history of long statements beside them."""
+    h = Hands(display, mouse, "")
+    path = os.path.join(display.folder, "notes.db")
+    sqlite3.connect(path).execute("create table notes (id integer primary key)").connection.close()
+    long = "select 'the last one' -- " + "x" * 40_000 + " end"
+    try:
+        for name, runs in (("one of 40,000 letters", [long]), ("200 of 400 letters", ["select 1 -- " + "y" * 388] * 199 + [long]), ("200 of 30,000 letters", ["select 1 -- " + "z" * 30_000] * 199 + [long])):
+            h.start_file(path)
+            for file in ("desks.toml", "windows.tsv", "history.tsv"):
+                if os.path.exists(os.path.join(h.home, file)):
+                    os.remove(os.path.join(h.home, file))
+            with open(os.path.join(h.home, "windows.tsv"), "w") as f:
+                f.write("lite\tqueries\t\t\t1440\t900\t\t\t946\t509\n")
+            with open(os.path.join(h.home, "history.tsv"), "w") as f:
+                f.writelines(f"{1798562041347541000 + n}\tHands\t1000\t1\tok\t{sql}\t\n" for n, sql in enumerate(runs))
+            # Without anything on the command line, as only then the windows of the last time come back.
+            app = subprocess.Popen([APP], env=display.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            alive = lambda: app.poll() is None
+            try:
+                seen = h.sees("select 'the last one'")
+                h.look(f"history-{len(runs)}-{len(runs[0])}")
+                confirm("LIB-13", f"The window comes back with a history of {name}", seen and alive(), h.words()[:400])
+                if seen:
+                    row = max((n for n in h.tree() if "select 'the last one'" in n["name"]), key=lambda n: len(n["name"]))
+                    confirm("LIB-13", f"A row is called by the beginning of its statement, with a history of {name}", len(row["name"]) < 400, len(row["name"]))
+                    h.ear.ask("press", row["key"])
+                    whole = h.until(lambda: any(n["text"] == long for n in h.tree()), 10)
+                    confirm("LIB-13", f"A press opens all of the statement, with a history of {name}", whole and alive(), [len(n["text"] or "") for n in h.tree() if n["text"]])
+            finally:
+                app.terminate()
+                app.wait()
+    finally:
+        h.close()
+
+
 def file_swapped(display, mouse, system, env):
     """A cell is edited, the file is replaced, and Save touches neither file. Then the new one shows, and saving works again."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -13753,6 +13789,7 @@ def main():
         (None, file_cut),
         (None, file_huge),
         (None, long_script),
+        (None, long_history),
         (None, short_layout),
         (None, slow_disk),
         (None, pressed_once),

@@ -201,7 +201,7 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, trino_engine, duck_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, trino_engine, duck_engine, pick_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
@@ -214,6 +214,10 @@ void session_signal(Session *s, char level, const char *text);
 uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */
 void session_wake(void);
+#ifdef __APPLE__
+// The path of an NSURL, for whoever frees it. `new` is a file that is not there yet. In `links.c`.
+char *mac_path(void *file, bool new);
+#endif
 void result_fail(Result *r, uint32_t status, const char *message);
 // Says what a column is really called, when SQL has another name for it.
 void result_called(Result *r, uint32_t column, const char *name);

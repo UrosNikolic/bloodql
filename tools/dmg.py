@@ -62,9 +62,12 @@ def main():
             shutil.rmtree(f"{at}/.fseventsd", ignore_errors=True)
             run("sync")
         finally:
-            for _ in range(5):
-                if subprocess.run(["hdiutil", "detach", at], capture_output=True).returncode == 0:
+            # Something like the search of the Mac can still have the volume open. All of it is written by now, so in the end it goes by force.
+            for n in range(8):
+                gone = subprocess.run(["hdiutil", "detach", at] + (["-force"] if n > 4 else []), capture_output=True, text=True)
+                if gone.returncode == 0:
                     break
+                print("The volume could not be ejected.", gone.stderr.strip(), flush=True)
                 subprocess.run(["sleep", "2"])
         # Right after the volume is gone the system can still hold on to the file for a moment.
         for left in range(5, -1, -1):
@@ -73,7 +76,7 @@ def main():
             done = subprocess.run(["hdiutil", "convert", rough, "-format", "ULMO", "-o", OUT], capture_output=True, text=True)
             if done.returncode == 0:
                 break
-            print("The disk image could not be packed.", done.stderr.strip())
+            print("The disk image could not be packed.", done.stderr.strip(), flush=True)
             if not left:
                 sys.exit(1)
             subprocess.run(["sleep", "3"])

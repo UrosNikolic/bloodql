@@ -254,7 +254,10 @@ def only_reading(lab):
             for page, names in (("Variables", ["New variable"]), ("Backups", ["New backup"]), ("Deployment", ["Pause"])):
                 h.press(page, True)
                 h.until(lambda: "Refresh" in h.words(), SLOW)
-                time.sleep(1.2)
+                if who == "full":
+                    h.until(lambda: w.has(*names), SLOW)
+                else:
+                    time.sleep(1.2)
                 got += w.has(*names)
                 h.look(f"{who}-{page}")
                 if page == "Variables" and h.sees("WINDOW_SHOP", SLOW) and w.click("WINDOW_SHOP, "):

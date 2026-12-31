@@ -164,6 +164,12 @@ def walk(folder, place):
     press("Save")
     check("CONN-41", "The window for saving starts with the name that stands there", opened and until(lambda: not panel()) and sees(f"{folder}/home/notes.csv"), what_is_there())
     check("CONN-41", "BloodQL is still there", subprocess.run(["pgrep", "-x", "BloodQL"], capture_output=True).returncode == 0)
+
+    press("Cancel")
+    for name, word in (("no ending", "second"), ("shop.db", "first")):
+        subprocess.run(["open", "-a", APP, f"{place}/{name}"], check=True)
+        check("CONN-41", f"{name} opens from Finder", sees(word), what_is_there())
+    picture("picking-finder")
     saved = kept(folder)
     check("CONN-41", "What was chosen is kept once", saved.count(f'file = "{place}/shop.db"') == 1 and "letter" not in saved, saved)
 

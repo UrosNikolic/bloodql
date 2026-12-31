@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { MOST_WAITING = 8, MOST_LONG = 4096 };
 
@@ -45,11 +46,28 @@ int64_t bql_link_next(uint8_t *out, size_t cap) {
 #include <objc/message.h>
 #include <objc/runtime.h>
 
+// The path as a person would type it. A Mac gives the accents of a name as letters of their own, and then one file would have two paths.
+char *mac_path(void *file, bool new) {
+    id url = file;
+    id text = ((id (*)(id, SEL))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path")), sel_registerName("precomposedStringWithCanonicalMapping"));
+    const char *typed = text ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+    // Some disks of other systems know the file only by the letters it was given with.
+    if (typed && (new || access(typed, F_OK) == 0)) return strdup(typed);
+    const char *given = ((const char *(*)(id, SEL))objc_msgSend)(url, sel_registerName("fileSystemRepresentation"));
+    return given ? strdup(given) : NULL;
+}
+
 static void opened(id self, SEL name, id app, id urls) {
     (void)self, (void)name, (void)app;
     unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(urls, sel_registerName("count"));
     for (unsigned long i = 0; i < n; i++) {
         id url = ((id (*)(id, SEL, unsigned long))objc_msgSend)(urls, sel_registerName("objectAtIndex:"), i);
+        if (((BOOL (*)(id, SEL))objc_msgSend)(url, sel_registerName("isFileURL"))) {
+            char *path = mac_path(url, false);
+            if (path) keep(path);
+            free(path);
+            continue;
+        }
         id text = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString"));
         const char *plain = text ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
         if (plain) keep(plain);

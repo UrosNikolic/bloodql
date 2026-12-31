@@ -1,0 +1,240 @@
+Move, resize, minimize and close a window that has no title bar.
+
+GNOME on Wayland leaves the title bar to the app. The library now knows when
+that is so. The app can start a move, open the desktop's menu of the window and
+minimize it, and dragging an edge or a corner resizes the window.
+
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -517,6 +517,21 @@
+     fn toggle(host: u64) = "blood_ui_toggle_zoom"
+ }
+ 
++/// The desktop draws no title bar for this window.
++pub const FRAME_BARE: u64 = 1
++pub const FRAME_MAXIMIZED: u64 = 2
++pub const FRAME_MOVE: u64 = 1
++pub const FRAME_MENU: u64 = 2
++pub const FRAME_MINIMIZE: u64 = 3
++
++/// The edge of a window on desktops that draw no title bar, such as GNOME. `state` adds up BARE and MAXIMIZED.
++/// `ask` takes MOVE while the left button is down, MENU after a right click, or MINIMIZE.
++@target(os = "macos", os = "linux")
++pub extern service WindowFrame {
++    fn state(host: u64) -> u64 = "blood_ui_frame_state"
++    fn ask(host: u64, what: u64) = "blood_ui_frame_ask"
++}
++
+ /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
+ /// so wiring `ui.WindowHost` never grants raw Objective-C / CoreFoundation pointer dereferencing,
+ /// and library callers pay `Cap.Unsafe` unless explicitly handed `ui.MacUnsafeHost`.
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1077,6 +1077,16 @@
+     if (s->kind == UI_SURFACE_XCB) x11_toggle_zoom(s);
+ }
+ 
++uint64_t blood_ui_frame_state(uint64_t host) {
++    BORROW_SHELL(s, host);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_frame_state(s) : 0u;
++}
++
++void blood_ui_frame_ask(uint64_t host, uint64_t what) {
++    BORROW_SHELL(s, host);
++    if (s && !s->dead && !s->is_panel && s->kind == UI_SURFACE_WAYLAND) wayland_frame_ask(s, what);
++}
++
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
+     BORROW_SHELL(s, host);
+     return s ? toggle_fullscreen(s) : 0;
+@@ -1897,6 +1907,8 @@
+ }
+ 
+ void blood_ui_toggle_zoom(uint64_t host) { (void)host; }
++uint64_t blood_ui_frame_state(uint64_t host) { (void)host; return 0u; }
++void blood_ui_frame_ask(uint64_t host, uint64_t what) { (void)host; (void)what; }
+ 
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
+     (void)host;
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -165,6 +165,12 @@
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
+     bool                  pending_maximized, maximized;
++    // The desktop draws no title bar, so moving, resizing and closing are ours to offer.
++    bool                  bare;
++    uint32_t              press_serial;
++    double                press_x, press_y;
++    bool                  left_held, moves;
++    uint32_t              edge;
+     int32_t               restore_w, restore_h;
+     double                ptr_x, ptr_y;
+     bool                  axis_fine;
+@@ -287,6 +293,8 @@
+ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_toggle_zoom(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_frame_state(const LinuxShell *s);
++UI_LINUX_INTERNAL void     wayland_frame_ask(LinuxShell *s, uint64_t what);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+ #if UI_LINUX_HAS_TEXT_INPUT
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -460,17 +460,39 @@
+     }
+     // In the order of UI_CURSOR_*, which is arrow, hand, text beam and the two resize shapes.
+     static const uint32_t shapes[] = { 1u, 4u, 9u, 26u, 27u };
+-    wl_proxy_marshal_flags(s->cursor_dev, 1u, NULL, 1u, 0u, s->ptr_serial, shapes[s->cursor_kind]);
++    // By XDG_TOPLEVEL_RESIZE_EDGE_*, which adds top 1, bottom 2, left 4 and right 8.
++    static const uint32_t edges[] = { 0u, 19u, 22u, 0u, 25u, 21u, 24u, 0u, 18u, 20u, 23u };
++    wl_proxy_marshal_flags(s->cursor_dev, 1u, NULL, 1u, 0u, s->ptr_serial, s->edge ? edges[s->edge] : shapes[s->cursor_kind]);
++}
++
++// The edge or corner of a window without a title bar that the pointer is on, as XDG_TOPLEVEL_RESIZE_EDGE_*.
++static uint32_t edge_at(const LinuxShell *s) {
++    if (!s->bare || s->is_panel || s->maximized || s->fullscreen) return 0u;
++    const double rim = 4.0, corner = 14.0, w = s->w_pt, h = s->h_pt, x = s->ptr_x, y = s->ptr_y;
++    if (x >= rim && y >= rim && x < w - rim && y < h - rim) return 0u;
++    uint32_t across = x < corner ? XDG_TOPLEVEL_RESIZE_EDGE_LEFT : x >= w - corner ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : 0u;
++    uint32_t down = y < corner ? XDG_TOPLEVEL_RESIZE_EDGE_TOP : y >= h - corner ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM : 0u;
++    return across | down;
++}
++
++static void look_at_edge(LinuxShell *s) {
++    uint32_t edge = s->left_held ? 0u : edge_at(s);
++    if (edge == s->edge) return;
++    s->edge = edge;
++    wl_apply_cursor(s);
+ }
+ 
+ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+     (void)p; (void)sf;
+     LinuxShell *s = d;
+     s->ptr_serial = ser;
+-    wl_apply_cursor(s);
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
++    // A move or a resize takes the pointer away, and its release never comes here.
++    s->left_held = s->moves = false;
++    s->edge = edge_at(s);
++    wl_apply_cursor(s);
+ }
+ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
+@@ -479,13 +501,34 @@
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
++    look_at_edge(s);
++    // The desktop takes over once the pointer has clearly moved, so a double click stays one.
++    if (s->moves && s->left_held && hypot(s->ptr_x - s->press_x, s->ptr_y - s->press_y) > 4.0) {
++        s->left_held = s->moves = false;
++        push_button(s, EV_UP, s->press_x, s->press_y, 0u, 0u);
++        xdg_toplevel_move(s->xdg_top, s->wl_seat, s->press_serial);
++        wl_display_flush(s->wl_dpy);
++        return;
++    }
+     push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
+ }
+ // A press and a release carry the point they happened at, so the host can tell a click from a drag.
+ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++        wl_clip_set_serial(s, ser);
++        s->press_serial = ser;
++        s->press_x = s->ptr_x;
++        s->press_y = s->ptr_y;
++        s->moves = false;
++        if (button == 0x110u && s->edge && s->xdg_top) {
++            xdg_toplevel_resize(s->xdg_top, s->wl_seat, ser, s->edge);
++            wl_display_flush(s->wl_dpy);
++            return;
++        }
++    }
++    if (button == 0x110u) s->left_held = state == WL_POINTER_BUTTON_STATE_PRESSED;
+     // BTN_LEFT, BTN_RIGHT and BTN_MIDDLE are 0x110 to 0x112, in the order HostEvent.mods numbers them.
+     if (button >= 0x110u && button <= 0x112u) push_button(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y, button - 0x110u, s->xkb_st ? xkb_mods(s->xkb_st) : 0u);
+ }
+@@ -741,7 +784,11 @@
+ };
+ #endif
+ 
+-static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) { (void)d; (void)deco; (void)mode; }
++static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
++    (void)deco;
++    LinuxShell *s = d;
++    s->bare = !s->is_panel && (mode != ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE || getenv("UI_LINUX_OWN_FRAME"));
++}
+ static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
+ 
+ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
+@@ -883,6 +930,8 @@
+     app_id_of(s->title, app_id, sizeof(app_id));
+     xdg_toplevel_set_title(s->xdg_top, s->title);
+     xdg_toplevel_set_app_id(s->xdg_top, app_id);
++    // GNOME has no such manager and leaves the title bar to the app.
++    s->bare = !s->is_panel;
+     if (s->deco_mgr) {
+         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
+         if (s->deco) {
+@@ -1053,6 +1102,20 @@
+     wl_display_flush(s->wl_dpy);
+ }
+ 
++UI_LINUX_INTERNAL uint64_t wayland_frame_state(const LinuxShell *s) {
++    if (s->fullscreen) return 0u;
++    return (s->bare ? UI_FRAME_BARE : 0u) | (s->maximized ? UI_FRAME_MAXIMIZED : 0u);
++}
++
++UI_LINUX_INTERNAL void wayland_frame_ask(LinuxShell *s, uint64_t what) {
++    if (!s->xdg_top || !s->wl_seat || s->fullscreen) return;
++    double us = (double)ui_scale_of(s);
++    if (what == UI_FRAME_MOVE) s->moves = s->left_held;
++    else if (what == UI_FRAME_MENU) xdg_toplevel_show_window_menu(s->xdg_top, s->wl_seat, s->press_serial, (int32_t)lround(s->press_x * us), (int32_t)lround(s->press_y * us));
++    else if (what == UI_FRAME_MINIMIZE) xdg_toplevel_set_minimized(s->xdg_top);
++    wl_display_flush(s->wl_dpy);
++}
++
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+     if (!s->xdg_top) return 0;
+     if (s->fullscreen) xdg_toplevel_unset_fullscreen(s->xdg_top);
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -3526,6 +3526,10 @@
+     return mus;
+ }
+ 
++// The Mac draws the title bar of every window and moves it itself.
++uint64_t blood_ui_frame_state(uint64_t host) { (void)host; return 0u; }
++void blood_ui_frame_ask(uint64_t host, uint64_t what) { (void)host; (void)what; }
++
+ void blood_ui_toggle_zoom(uint64_t host) {
+     BORROW_SHELL(s, host);
+     if (!s || s->headless || !s->window || s->is_panel) return;
+diff --git a/pkg/ui/ui_host_abi.h b/pkg/ui/ui_host_abi.h
+--- a/pkg/ui/ui_host_abi.h
++++ b/pkg/ui/ui_host_abi.h
+@@ -44,6 +44,13 @@
+ #define UI_CURSOR_RESIZE_EW 3u
+ #define UI_CURSOR_RESIZE_NS 4u
+ 
++// What blood_ui_frame_state adds up, and what blood_ui_frame_ask takes.
++#define UI_FRAME_BARE      1u
++#define UI_FRAME_MAXIMIZED 2u
++#define UI_FRAME_MOVE      1u
++#define UI_FRAME_MENU      2u
++#define UI_FRAME_MINIMIZE  3u
++
+ // blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
+ #ifndef UI_PRESENT_SYNC_TX
+ #define UI_PRESENT_SYNC_TX        0x10u

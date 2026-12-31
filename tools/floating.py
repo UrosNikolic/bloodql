@@ -1,5 +1,6 @@
 """A desktop that can expand a window. The off-screen one only tiles, so this stands between it and the app, passes everything on,
-and answers the two requests of a double click on the top bar the way GNOME and KDE do. Restoring leaves the size to the app."""
+and answers the two requests of a double click on the top bar the way GNOME and KDE do. Restoring leaves the size to the app.
+A bare one offers no title bars, like GNOME, and writes down what the app asks for instead."""
 import array
 import json
 import os
@@ -14,8 +15,8 @@ OURS = 0xF0000000
 
 
 class Floating:
-    def __init__(self, display):
-        self.display = display
+    def __init__(self, display, bare=False):
+        self.display, self.bare = display, bare
         self.path = os.path.join(display.folder, "wayland-floating")
         self.asked = []
         self.server = socket.socket(socket.AF_UNIX)
@@ -128,6 +129,12 @@ class Line:
             self.expanded = opcode == 9
             self.desk.asked.append("expand" if self.expanded else "restore")
             return b"", self.told(*(self.desk.display.size if self.expanded else (0, 0)))
+        elif kind == "xdg_toplevel" and opcode == 4:
+            self.desk.asked.append("menu %d %d" % struct.unpack_from("<ii", body, 8))
+        elif kind == "xdg_toplevel" and opcode in (5, 13):
+            self.desk.asked.append("move" if opcode == 5 else "minimize")
+        elif kind == "xdg_toplevel" and opcode == 6:
+            self.desk.asked.append("resize %d" % struct.unpack_from("<I", body, 8))
         return message, b""
 
     def told(self, width, height):
@@ -140,6 +147,8 @@ class Line:
     def from_desk(self, who, opcode, message):
         if who == 1 and opcode == 1:  # This number is free again.
             self.kinds.pop(struct.unpack_from("<I", message, 8)[0], None)
+        if self.desk.bare and self.kinds.get(who) == "wl_registry" and opcode == 0 and b"zxdg_decoration_manager" in message:
+            return b"", b""
         # What the real desktop says about the window keeps the state that it does not know of.
         if self.kinds.get(who) == "xdg_toplevel" and opcode == 0 and self.expanded:
             length = struct.unpack_from("<I", message, 16)[0]

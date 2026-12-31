@@ -10422,6 +10422,87 @@ def lists_in_front(display, mouse, system, env):
         h.close()
 
 
+def without_a_title_bar(display, mouse, system, env):
+    """On a desktop that draws no title bar, such as GNOME, the window is moved, resized and closed by its own means."""
+    import floating
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "bare.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    desk = floating.Floating(display, bare=True)
+    names = ("Minimize", "Maximize", "Close")
+
+    def shown():
+        return {n["name"]: n["box"] for n in h.tree() if n["role"] == "button" and n["name"] in (*names, "Restore")}
+
+    def drag(x, y, by_x, by_y):
+        left, top, _, _ = desk.size()[0]
+        mouse.move(left + x - 1, top + y)
+        mouse.move(left + x, top + y)
+        time.sleep(0.2)
+        mouse.button(1)
+        for step in range(1, 11):
+            time.sleep(0.03)
+            mouse.move(left + x + by_x * step // 10, top + y + by_y * step // 10)
+        mouse.button(0)
+        time.sleep(0.6)
+
+    try:
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client", "WAYLAND_DISPLAY": "wayland-floating"}) as run:
+            h.sees("Hands", 10)
+            desk.lift()
+            # The desktop behind draws a border of its own around a window that asks for nothing.
+            at = shown()
+            h.look("window-bare")
+            confirm("WINDOW-14", "The top bar has buttons to minimize, maximize and close", all(n in at for n in names), at)
+            was = desk.size()[0]
+            mouse.click(was[0] + 640, was[1] + 18)
+            time.sleep(0.6)
+            confirm("WINDOW-14", "A click alone moves nothing", not desk.asked and desk.size()[0] == was, desk.asked)
+            drag(640, 18, 60, 40)
+            now = desk.size()[0]
+            confirm("WINDOW-14", "Dragging the top bar moves the window", desk.asked == ["move"] and 0 <= 60 - (now[0] - was[0]) <= 8 and 0 <= 40 - (now[1] - was[1]) <= 8 and now[2:] == was[2:], (was, now, desk.asked))
+            desk.asked.clear()
+            drag(640, 18, -60, -40)
+            confirm("WINDOW-14", "It can be dragged again right away", desk.asked == ["move"] and all(abs(a - b) <= 8 for a, b in zip(desk.size()[0], was)), (was, desk.size(), desk.asked))
+            desk.asked.clear()
+            mouse.click(was[0] + 640, was[1] + 18, RIGHT)
+            confirm("WINDOW-14", "A right click asks the desktop for its menu of the window at that place", len(desk.asked) == 1 and desk.asked[0].startswith("menu 6"), desk.asked)
+            desk.asked.clear()
+            drag(was[2] - 2, was[3] - 2, 80, 50)
+            now = desk.size()[0]
+            confirm("WINDOW-14", "The corner makes the window larger", desk.asked == ["resize 10"] and abs(now[2] - was[2] - 80) <= 2 and abs(now[3] - was[3] - 50) <= 2, (was, now, desk.asked))
+            desk.asked.clear()
+            drag(1, 300, 40, 0)
+            confirm("WINDOW-14", "An edge moves only that side", desk.asked == ["resize 4"] and desk.size()[0][3] == now[3], (now, desk.size(), desk.asked))
+            desk.asked.clear()
+            drag(450, 300, 40, 40)
+            confirm("WINDOW-14", "Dragging on the page moves nothing", not desk.asked, desk.asked)
+            h.press("Maximize")
+            time.sleep(0.8)
+            h.look("window-bare-large")
+            large = desk.size()[0][2:]
+            confirm("WINDOW-14", "The button expands the window and then offers to restore it", large == tuple(display.size) and "Restore" in shown() and "Maximize" not in shown(), (large, desk.asked))
+            h.press("Restore")
+            time.sleep(0.8)
+            desk.asked.clear()
+            h.press("Minimize")
+            time.sleep(0.4)
+            confirm("WINDOW-14", "The button minimizes the window", desk.asked == ["minimize"] and run.alive(), desk.asked)
+            h.press("Close")
+            time.sleep(1.5)
+            confirm("WINDOW-14", "The button closes the window", not run.alive(), "")
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client"}) as run:
+            h.sees("Hands", 10)
+            confirm("WINDOW-14", "With a title bar from the desktop there are no second buttons", not shown(), shown())
+    finally:
+        desk.close()
+        h.close()
+
+
 def growing(display, mouse, system, env):
     """A double click on the empty part of the top bar expands the window, and another brings back the size it had."""
     import floating
@@ -11964,7 +12045,8 @@ def by_ear(display, mouse, system, env):
                     break
             confirm("KEYS-05", "F6 goes round the parts of the window", 3 <= len(set(stops)) <= 6, str(stops))
             for n in tree():
-                if n["role"] == "button" and n["name"].startswith("customers"):
+                # The tab of the table in the top bar has the same name.
+                if n["role"] == "button" and n["name"].startswith("customers") and n["box"][0] < 300 and n["box"][1] > 44:
                     ear.ask("focus", n["key"])
             time.sleep(0.3)
             first = on()[1]
@@ -11975,6 +12057,16 @@ def by_ear(display, mouse, system, env):
             key("Home")
             again_ = on()[1]
             confirm("KEYS-02", "Arrows, End and Home go through the list of tables", first.startswith("customers") and second != first and last not in (first, second) and again_ not in (last, second), str((first, second, last, again_)))
+            for _ in range(20):
+                if on()[1].startswith("customers"):
+                    break
+                key("Down")
+            passed_by = []
+            for _ in range(4):
+                key("Down")
+                passed_by.append(on()[1])
+            key("Up")
+            confirm("KEYS-02", "The arrows go through the columns of the open table and on to the next one", passed_by[:3] == ["id, integer", "name, text", "orders"], str(passed_by))
             # The rows.
             press("orders")
             time.sleep(0.6)

@@ -32,7 +32,7 @@ def main():
     if len(sys.argv) > 5 and sys.argv[4] == "--alone":
         with open(sys.argv[3]) as f:
             again = json.load(f)
-        ran = {r["scenario"] for r in again if r["state"] == "pass"} - {r["scenario"] for r in again if r["state"] == "FAIL"}
+        ran = {r["scenario"] for r in again if r["state"] in ("pass", "gap")} - {r["scenario"] for r in again if r["state"] == "FAIL"}
         # A check that stopped early stands under RUN-01 as well, beside each of its own scenarios.
         lost = [r for r in results if r["state"] == "FAIL" and not (r["scenario"] == "RUN-01" and "stopped early" in r["name"])]
         missing = sorted({r["scenario"] for r in lost} - ran)
@@ -54,7 +54,7 @@ def main():
     count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
     words = {"pass": "passed", "gap": "known gap", "FAIL": "failed"}
     lines = [f"# BloodQL {version}, every check", "", f"{len({r['scenario'] for r in results})} scenarios with {len(results)} checks ran against commit {report['commit']}. {count['pass']} passed, {count['FAIL']} failed and {count['gap']} {'is a known gap' if count['gap'] == 1 else 'are known gaps'}.{also}", ""]
-    lines += ["The scenarios are in [tests/scenarios](../../tests/scenarios), with their steps. The databases are PostgreSQL 9.4 to 19, MySQL 8.0, 8.4 and 9, MariaDB 10.6, 10.11, 11.4, 11.8 and 13.1, SQL Server 2019, 2022 and 2025, ClickHouse 24 and 26, Trino 484, SQLite, Cloudflare D1 and Convex, on this computer and in its cloud. What needs a clean Linux or a Mac runs [on GitHub](https://github.com/UrosNikolic/bloodql/actions) for every version."]
+    lines += ["The scenarios are in [tests/scenarios](../../tests/scenarios), with their steps. The databases are PostgreSQL 9.4 to 19, MySQL 8.0, 8.4 and 9, MariaDB 10.6, 10.11, 11.4, 11.8 and 13.1, SQL Server 2019, 2022 and 2025, ClickHouse 24 and 26, Trino 484, DuckDB 2.0.1, SQLite, Cloudflare D1 and Convex, on this computer and in its cloud. What needs a clean Linux or a Mac runs [on GitHub](https://github.com/UrosNikolic/bloodql/actions) for every version."]
     measured = [r for r in results if "value" in r]
     lines += ["", "## Measured", "", "| What | Measured | Limit |", "| --- | --- | --- |"]
     lines += [f"| {plain(r['name'])} | {round(r['value'], 1):g} {r['unit']} | {r['limit']} {r['unit']} |" for r in measured]

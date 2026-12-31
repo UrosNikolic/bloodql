@@ -4,4 +4,4 @@
 
 **Expected.** The Mac's own window opens every time. Leaving it changes nothing. The database opens and is saved once, and the text file is refused by its name. The path stands in the field, the window goes with its form, and the one for saving starts with the name that stands in the field.
 
-**Checked by.** `tools/picking_mac.py`, on GitHub's Mac, with buttons pressed by their names
+**Checked by.** `tools/picking_mac.py` with `tools/hands_mac.c`, on GitHub's Mac, with buttons pressed by their names

@@ -11,56 +11,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "build", "BloodQL.app")
 PICTURES = os.path.join(ROOT, "build", "pictures")
+HANDS = os.path.join(ROOT, "build", "hands_mac")
 failed = 0
-
-# Every part of the front window as a line with its role, its name and its text.
-PARTS = """
-tell application "System Events" to tell process "BloodQL"
-    set told to ""
-    repeat with w in windows
-        set told to told & "window|" & (name of w as text) & "|" & linefeed
-        repeat with e in (entire contents of w)
-            try
-                set r to role of e
-                set n to ""
-                try
-                    set n to description of e
-                end try
-                try
-                    if (title of e) is not missing value and (title of e) is not "" then set n to title of e
-                end try
-                set x to ""
-                try
-                    set x to value of e as text
-                end try
-                set told to told & r & "|" & n & "|" & x & linefeed
-            end try
-        end repeat
-    end repeat
-    return told
-end tell
-"""
-PRESS = """
-on run argv
-    tell application "System Events" to tell process "BloodQL"
-        repeat with w in windows
-            repeat with e in (entire contents of w)
-                try
-                    set n to description of e
-                    try
-                        if (title of e) is not missing value and (title of e) is not "" then set n to title of e
-                    end try
-                    if n is (item 1 of argv) and role of e is not "AXStaticText" then
-                        perform action "AXPress" of e
-                        return "pressed"
-                    end if
-                end try
-            end repeat
-        end repeat
-        return "nothing has that name"
-    end tell
-end run
-"""
 
 
 def check(scenario, title, good, about=""):
@@ -69,13 +21,17 @@ def check(scenario, title, good, about=""):
     print(f"{scenario} {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}", flush=True)
 
 
-def script(text, *words):
-    done = subprocess.run(["osascript", "-", *words], input=text, capture_output=True, text=True, timeout=60)
-    return done.stdout.strip() if done.returncode == 0 else f"refused: {done.stderr.strip()}"
+def hands(what, *words):
+    """What tools/hands_mac.c says about the running app."""
+    app = subprocess.run(["pgrep", "-x", "BloodQL"], capture_output=True, text=True).stdout.split()
+    if not app:
+        return 1, "", "BloodQL is not running"
+    done = subprocess.run([HANDS, what, app[0], *words], capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout, done.stderr.strip()
 
 
 def parts():
-    return [line.split("|", 2) for line in script(PARTS).splitlines() if line.count("|") >= 2]
+    return [line.split("\t", 2) for line in hands("tree")[1].splitlines() if line.count("\t") >= 2]
 
 
 def sees(text, seconds=10):
@@ -92,10 +48,9 @@ def until(what, seconds=10):
 
 
 def press(name):
-    said = ""
     for _ in range(12):
-        said = script(PRESS, name)
-        if said == "pressed":
+        code, _, said = hands("press", name)
+        if code == 0:
             time.sleep(0.6)
             return True
         time.sleep(0.4)
@@ -104,9 +59,9 @@ def press(name):
 
 
 def keys(line):
-    said = script(f'tell application "System Events" to {line}')
-    if said.startswith("refused"):
-        print(said, flush=True)
+    done = subprocess.run(["osascript", "-e", f'tell application "System Events" to {line}'], capture_output=True, text=True, timeout=60)
+    if done.returncode:
+        print(f"no keys: {done.stderr.strip()}", flush=True)
     time.sleep(0.7)
 
 
@@ -133,6 +88,7 @@ def pick(path):
 
 def main():
     os.makedirs(PICTURES, exist_ok=True)
+    subprocess.run(["clang", "-Wall", "-Wextra", os.path.join(ROOT, "tools", "hands_mac.c"), "-framework", "ApplicationServices", "-o", HANDS], check=True)
     with tempfile.TemporaryDirectory(prefix="bloodql-pick") as folder:
         folder = os.path.realpath(folder)
         place = f"{folder}/shop é"
@@ -160,8 +116,8 @@ def kept(folder):
 
 
 def walk(folder, place):
-    until(lambda: len(parts()) > 3, 20)
-    print("\n".join("|".join(p) for p in parts()[:60]), flush=True)
+    until(lambda: len(parts()) > 8, 20)
+    print("\n".join(" | ".join(p) for p in parts()[:80]), hands("tree")[2], flush=True)
     keys('set frontmost of process "BloodQL" to true')
     press("Add a database")
     press("Open a file")

@@ -1812,7 +1812,7 @@ def connection_form(display, mouse, system, env):
         add()
         click(720, 472)
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
-        click(490, 517)
+        click(584, 517)
         before = picture("form")
         click(503, 658, 1.2)
         refused = picture("form-refused")
@@ -1905,7 +1905,7 @@ def share_page(display, mouse, system, env):
             f.write("")
         time.sleep(1.2)
         look("share-none")
-        click(616, 517, 1.0)
+        click(713, 517, 1.0)
         subprocess.run(["wtype", "-s", "150", "--", out], env=display.env, check=True)
         time.sleep(0.4)
         display.keys("Return")
@@ -5260,7 +5260,7 @@ def gather(display, mouse, system, env):
         copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
         confirm("LINK-07", "The menu of a saved connection copies its link without the password", copied == f"postgres://postgres@127.0.0.1:{lab.SERVERS['pg18'][0]}/postgres", copied.replace(lab.PASSWORD, "PASSWORD"))
         count = len(saved())
-        mouse.click(616, 756)
+        mouse.click(713, 756)
         time.sleep(0.8)
         picture("gathered-again")
         # Only Storefront is left, which was not ticked the first time.
